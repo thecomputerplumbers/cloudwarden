@@ -12,6 +12,7 @@ Bitwarden's own servers, so cloudwarden ships all three parts itself:
 | ---------------------- | --------------------------------------------------------------------------- | --------------------------- |
 | Server API and storage | `apps/web/worker/secrets-manager.ts`, `apps/web/db/schema/secrets.ts`       | TypeScript (Worker, D1)     |
 | Management screens     | `apps/web/vault/ui/secrets/`, crypto in `apps/web/vault/crypto/secrets.ts`  | TypeScript (React, browser) |
+| CLI (`cw`)             | `apps/cli/` (`bin/cw`)                                                      | TypeScript (Node 26)        |
 | In-cluster reader      | `services/secrets-reader/` (Helm chart in `services/secrets-reader/chart/`) | Go                          |
 
 Like the vault, it is end-to-end encrypted: the server stores only ciphertext
