@@ -318,7 +318,10 @@ export function Unlock({ notice }: { notice?: ReactNode }) {
             autoFocus
             required
             value={password}
-            onChange={(e) => setPassword(e.target.value)}
+            onChange={(e) => {
+              setPassword(e.target.value)
+              vault.prepareUnlock()
+            }}
             className="h-10"
           />
         </div>

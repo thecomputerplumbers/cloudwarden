@@ -452,11 +452,11 @@ function withCollectionIds(
   mappings: { cipherId: string; collectionId: string }[]
 ) {
   const collectionIds = new Map<string, string[]>()
-  for (const { cipherId, collectionId } of mappings)
-    collectionIds.set(cipherId, [
-      ...(collectionIds.get(cipherId) ?? []),
-      collectionId,
-    ])
+  for (const { cipherId, collectionId } of mappings) {
+    const ids = collectionIds.get(cipherId)
+    if (ids) ids.push(collectionId)
+    else collectionIds.set(cipherId, [collectionId])
+  }
   return locators.map((locator) => ({
     ...locator,
     collectionIds: collectionIds.get(locator.id) ?? [],
@@ -664,94 +664,24 @@ export async function listVaultOrganizations(
     .all()
 }
 
-export async function listVaultCollections(
-  env: CloudflareEnv,
-  orgId: string,
-  membership: Membership
-) {
-  const db = drizzle(env.DB)
-  if (membership.accessAll || membership.role <= 1)
-    return db
-      .select()
-      .from(vaultCollection)
-      .where(eq(vaultCollection.orgId, orgId))
-      .all()
-  const groups = await db
-    .select({ id: vaultGroup.id, accessAll: vaultGroup.accessAll })
-    .from(vaultGroupMember)
-    .innerJoin(vaultGroup, eq(vaultGroup.id, vaultGroupMember.groupId))
-    .where(
-      and(
-        eq(vaultGroupMember.membershipId, membership.id),
-        eq(vaultGroup.orgId, orgId)
-      )
-    )
-    .all()
-  if (groups.some((group) => group.accessAll))
-    return db
-      .select()
-      .from(vaultCollection)
-      .where(eq(vaultCollection.orgId, orgId))
-      .all()
-  const rows = await db
-    .select({ collection: vaultCollection })
-    .from(vaultCollectionMember)
-    .innerJoin(
-      vaultCollection,
-      eq(vaultCollection.id, vaultCollectionMember.collectionId)
-    )
-    .where(
-      and(
-        eq(vaultCollection.orgId, orgId),
-        eq(vaultCollectionMember.membershipId, membership.id)
-      )
-    )
-    .all()
-  if (!groups.length) return rows.map((row) => row.collection)
-  const groupRows = await db
-    .select({ collection: vaultCollection })
-    .from(vaultGroupCollection)
-    .innerJoin(
-      vaultCollection,
-      eq(vaultCollection.id, vaultGroupCollection.collectionId)
-    )
-    .where(
-      and(
-        eq(vaultCollection.orgId, orgId),
-        inArray(
-          vaultGroupCollection.groupId,
-          groups.map((group) => group.id)
-        )
-      )
-    )
-    .all()
-  return [
-    ...new Map(
-      [...rows, ...groupRows].map((row) => [row.collection.id, row.collection])
-    ).values(),
-  ]
-}
-
 export type VaultCollectionRights = {
   readOnly: boolean
   hidePasswords: boolean
   manage: boolean
 }
 
-// Pass `collections` when the caller already has this member's
-// `listVaultCollections` result, so they are not read twice.
-export async function listVaultCollectionRights(
-  env: CloudflareEnv,
-  orgId: string,
-  membership: Membership,
-  known?: Awaited<ReturnType<typeof listVaultCollections>>
+type MemberGrant = VaultCollectionRights & { collectionId: string }
+
+/** The collections a member sees and their rights in each, from the organization's rows. */
+export function resolveCollectionAccess(
+  membership: Pick<Membership, "role" | "accessAll">,
+  collections: Collection[],
+  groups: { accessAll: boolean }[],
+  direct: MemberGrant[],
+  grouped: MemberGrant[]
 ) {
   const rights = new Map<string, VaultCollectionRights>()
-  if (membership.orgId !== orgId || membership.status !== 2) return rights
-  const collections =
-    known ?? (await listVaultCollections(env, orgId, membership))
-  // Owners and administrators already have full collection rights. Resolve
-  // their role before reading group grants, which cannot change the result.
+  // Owners and administrators have full rights; grants cannot change that.
   if (membership.role <= 1) {
     for (const collection of collections)
       rights.set(collection.id, {
@@ -759,99 +689,275 @@ export async function listVaultCollectionRights(
         hidePasswords: false,
         manage: true,
       })
-    return rights
+    return { collections, rights }
   }
-  const db = drizzle(env.DB)
-  const groups = await db
-    .select({ id: vaultGroup.id, accessAll: vaultGroup.accessAll })
-    .from(vaultGroupMember)
-    .innerJoin(vaultGroup, eq(vaultGroup.id, vaultGroupMember.groupId))
-    .where(
-      and(
-        eq(vaultGroupMember.membershipId, membership.id),
-        eq(vaultGroup.orgId, orgId)
-      )
-    )
-    .all()
   const accessAll =
     membership.accessAll || groups.some((group) => group.accessAll)
-  const direct = await db
-    .select({
-      id: vaultCollectionMember.collectionId,
-      readOnly: vaultCollectionMember.readOnly,
-      hidePasswords: vaultCollectionMember.hidePasswords,
-      manage: vaultCollectionMember.manage,
-    })
-    .from(vaultCollectionMember)
-    .innerJoin(
-      vaultCollection,
-      eq(vaultCollection.id, vaultCollectionMember.collectionId)
-    )
-    .where(
-      and(
-        eq(vaultCollectionMember.membershipId, membership.id),
-        eq(vaultCollection.orgId, orgId)
-      )
-    )
-    .all()
-  const directById = new Map(direct.map((entry) => [entry.id, entry]))
-  const groupRows = groups.length
-    ? await db
-        .select({
-          id: vaultGroupCollection.collectionId,
-          readOnly: vaultGroupCollection.readOnly,
-          hidePasswords: vaultGroupCollection.hidePasswords,
-          manage: vaultGroupCollection.manage,
-        })
-        .from(vaultGroupCollection)
-        .innerJoin(
-          vaultCollection,
-          eq(vaultCollection.id, vaultGroupCollection.collectionId)
-        )
-        .where(
-          and(
-            eq(vaultCollection.orgId, orgId),
-            inArray(
-              vaultGroupCollection.groupId,
-              groups.map((group) => group.id)
-            )
-          )
-        )
-        .all()
-    : []
+  const directById = new Map(
+    direct.map(({ collectionId, readOnly, hidePasswords, manage }) => [
+      collectionId,
+      { readOnly, hidePasswords, manage },
+    ])
+  )
   const groupById = new Map<string, VaultCollectionRights>()
-  for (const entry of groupRows) {
-    const previous = groupById.get(entry.id)
-    groupById.set(entry.id, {
+  for (const entry of grouped) {
+    const previous = groupById.get(entry.collectionId)
+    groupById.set(entry.collectionId, {
       readOnly: (previous?.readOnly ?? true) && entry.readOnly,
       hidePasswords: (previous?.hidePasswords ?? true) && entry.hidePasswords,
       manage: (previous?.manage ?? false) || entry.manage,
     })
   }
-  for (const collection of collections) {
-    const directGrant = directById.get(collection.id)
-    if (accessAll) {
+  for (const { id } of collections) {
+    const grant = directById.get(id) ?? groupById.get(id)
+    if (accessAll)
       // Broad vault access grants read/write access, never administrative
       // control. A separate explicit collection grant may grant management.
-      rights.set(collection.id, {
+      rights.set(id, {
         readOnly: false,
         hidePasswords: false,
-        manage: (directGrant ?? groupById.get(collection.id))?.manage ?? false,
+        manage: grant?.manage ?? false,
       })
-      continue
-    }
-    if (directGrant)
-      rights.set(collection.id, {
-        readOnly: directGrant.readOnly,
-        hidePasswords: directGrant.hidePasswords,
-        manage: directGrant.manage,
-      })
-    else {
-      const groupGrant = groupById.get(collection.id)
-      if (groupGrant) rights.set(collection.id, groupGrant)
-    }
+    else if (grant) rights.set(id, grant)
   }
-  return rights
+  return { collections: collections.filter(({ id }) => rights.has(id)), rights }
+}
+
+const grantColumns = (
+  table: typeof vaultCollectionMember | typeof vaultGroupCollection
+) => ({
+  collectionId: table.collectionId,
+  readOnly: table.readOnly,
+  hidePasswords: table.hidePasswords,
+  manage: table.manage,
+})
+
+/** One member's collections and rights in an organization, in one round trip. */
+export async function vaultCollectionAccess(
+  env: CloudflareEnv,
+  orgId: string,
+  membership: Membership
+) {
+  const db = drizzle(env.DB)
+  const collections = db
+    .select()
+    .from(vaultCollection)
+    .where(eq(vaultCollection.orgId, orgId))
+  if (membership.role <= 1)
+    return resolveCollectionAccess(membership, await collections, [], [], [])
+  return resolveCollectionAccess(
+    membership,
+    ...(await db.batch([
+      collections,
+      db
+        .select({ accessAll: vaultGroup.accessAll })
+        .from(vaultGroupMember)
+        .innerJoin(vaultGroup, eq(vaultGroup.id, vaultGroupMember.groupId))
+        .where(
+          and(
+            eq(vaultGroupMember.membershipId, membership.id),
+            eq(vaultGroup.orgId, orgId)
+          )
+        ),
+      db
+        .select(grantColumns(vaultCollectionMember))
+        .from(vaultCollectionMember)
+        .where(eq(vaultCollectionMember.membershipId, membership.id)),
+      db
+        .select(grantColumns(vaultGroupCollection))
+        .from(vaultGroupMember)
+        .innerJoin(vaultGroup, eq(vaultGroup.id, vaultGroupMember.groupId))
+        .innerJoin(
+          vaultGroupCollection,
+          eq(vaultGroupCollection.groupId, vaultGroup.id)
+        )
+        .where(
+          and(
+            eq(vaultGroupMember.membershipId, membership.id),
+            eq(vaultGroup.orgId, orgId)
+          )
+        ),
+    ]))
+  )
+}
+
+export const listVaultCollections = async (
+  env: CloudflareEnv,
+  orgId: string,
+  membership: Membership
+) => (await vaultCollectionAccess(env, orgId, membership)).collections
+
+export const listVaultCollectionRights = async (
+  env: CloudflareEnv,
+  orgId: string,
+  membership: Membership
+) =>
+  membership.orgId === orgId && membership.status === 2
+    ? (await vaultCollectionAccess(env, orgId, membership)).rights
+    : new Map<string, VaultCollectionRights>()
+
+function byOrganization<T extends { orgId: string }>(rows: T[]) {
+  const groups = new Map<string, T[]>()
+  for (const row of rows) {
+    const group = groups.get(row.orgId)
+    if (group) group.push(row)
+    else groups.set(row.orgId, [row])
+  }
+  return groups
+}
+
+/**
+ * Every organization a user belongs to, with the collections, rights and
+ * cipher locators sync needs. One batch keyed by the user, so the cost is one
+ * round trip however many organizations there are, and every row comes from
+ * the same moment.
+ */
+export async function listVaultAccess(env: CloudflareEnv, userId: string) {
+  const db = drizzle(env.DB)
+  const active = and(
+    eq(vaultMembership.userId, userId),
+    eq(vaultMembership.status, 2),
+    isNull(vaultOrganization.deletingAt)
+  )
+  const inOrganization = eq(vaultOrganization.id, vaultMembership.orgId)
+  // D1 returns a batch's rows keyed by column name, so no statement here may
+  // select two columns with the same name: the later one would win.
+  const [
+    organizations,
+    memberships,
+    collections,
+    groups,
+    direct,
+    grouped,
+    locators,
+    links,
+  ] = await db.batch([
+    db
+      .select({ organization: vaultOrganization })
+      .from(vaultMembership)
+      .innerJoin(vaultOrganization, inOrganization)
+      .where(active),
+    db
+      .select({ membership: vaultMembership })
+      .from(vaultMembership)
+      .innerJoin(vaultOrganization, inOrganization)
+      .where(active),
+    db
+      .select({ collection: vaultCollection })
+      .from(vaultMembership)
+      .innerJoin(vaultOrganization, inOrganization)
+      .innerJoin(
+        vaultCollection,
+        eq(vaultCollection.orgId, vaultMembership.orgId)
+      )
+      .where(active),
+    db
+      .select({ orgId: vaultGroup.orgId, accessAll: vaultGroup.accessAll })
+      .from(vaultMembership)
+      .innerJoin(vaultOrganization, inOrganization)
+      .innerJoin(
+        vaultGroupMember,
+        eq(vaultGroupMember.membershipId, vaultMembership.id)
+      )
+      .innerJoin(
+        vaultGroup,
+        and(
+          eq(vaultGroup.id, vaultGroupMember.groupId),
+          eq(vaultGroup.orgId, vaultMembership.orgId)
+        )
+      )
+      .where(active),
+    db
+      .select({
+        orgId: vaultMembership.orgId,
+        ...grantColumns(vaultCollectionMember),
+      })
+      .from(vaultMembership)
+      .innerJoin(vaultOrganization, inOrganization)
+      .innerJoin(
+        vaultCollectionMember,
+        eq(vaultCollectionMember.membershipId, vaultMembership.id)
+      )
+      .where(active),
+    db
+      .select({
+        orgId: vaultMembership.orgId,
+        ...grantColumns(vaultGroupCollection),
+      })
+      .from(vaultMembership)
+      .innerJoin(vaultOrganization, inOrganization)
+      .innerJoin(
+        vaultGroupMember,
+        eq(vaultGroupMember.membershipId, vaultMembership.id)
+      )
+      .innerJoin(
+        vaultGroup,
+        and(
+          eq(vaultGroup.id, vaultGroupMember.groupId),
+          eq(vaultGroup.orgId, vaultMembership.orgId)
+        )
+      )
+      .innerJoin(
+        vaultGroupCollection,
+        eq(vaultGroupCollection.groupId, vaultGroup.id)
+      )
+      .where(active),
+    db
+      .select({ locator: vaultOrgCipher })
+      .from(vaultMembership)
+      .innerJoin(vaultOrganization, inOrganization)
+      .innerJoin(
+        vaultOrgCipher,
+        eq(vaultOrgCipher.orgId, vaultMembership.orgId)
+      )
+      .where(active),
+    db
+      .select({
+        cipherId: vaultOrgCipherCollection.cipherId,
+        collectionId: vaultOrgCipherCollection.collectionId,
+      })
+      .from(vaultMembership)
+      .innerJoin(vaultOrganization, inOrganization)
+      .innerJoin(
+        vaultOrgCipher,
+        eq(vaultOrgCipher.orgId, vaultMembership.orgId)
+      )
+      .innerJoin(
+        vaultOrgCipherCollection,
+        eq(vaultOrgCipherCollection.cipherId, vaultOrgCipher.id)
+      )
+      .where(active),
+  ])
+  const collectionsByOrg = byOrganization(
+    collections.map((row) => row.collection)
+  )
+  const groupsByOrg = byOrganization(groups)
+  const directByOrg = byOrganization(direct)
+  const groupedByOrg = byOrganization(grouped)
+  const locatorsByOrg = byOrganization(
+    withCollectionIds(
+      locators.map((row) => row.locator),
+      links
+    )
+  )
+  const membershipByOrg = new Map(
+    memberships.map(({ membership }) => [membership.orgId, membership])
+  )
+  return organizations.map(({ organization }) => {
+    const membership = membershipByOrg.get(organization.id)!
+    return {
+      organization,
+      membership,
+      ...resolveCollectionAccess(
+        membership,
+        collectionsByOrg.get(organization.id) ?? [],
+        groupsByOrg.get(organization.id) ?? [],
+        directByOrg.get(organization.id) ?? [],
+        groupedByOrg.get(organization.id) ?? []
+      ),
+      locators: locatorsByOrg.get(organization.id) ?? [],
+    }
+  })
 }
 
 export function cipherCollectionRights(

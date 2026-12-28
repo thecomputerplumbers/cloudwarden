@@ -318,6 +318,7 @@ export const vaultMembership = sqliteTable(
       table.orgId,
       table.userId
     ),
+    index("vault_membership_user_idx").on(table.userId),
   ]
 )
 
@@ -353,16 +354,20 @@ export const vaultDirectoryIdentity = sqliteTable(
   ]
 )
 
-export const vaultCollection = sqliteTable("vault_collection", {
-  id: text("id").primaryKey(),
-  orgId: text("org_id")
-    .notNull()
-    .references(() => vaultOrganization.id, { onDelete: "cascade" }),
-  name: text("name").notNull(),
-  externalId: text("external_id"),
-  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-})
+export const vaultCollection = sqliteTable(
+  "vault_collection",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => vaultOrganization.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    externalId: text("external_id"),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [index("vault_collection_org_idx").on(table.orgId)]
+)
 
 export const vaultCollectionMember = sqliteTable(
   "vault_collection_member",
@@ -386,6 +391,7 @@ export const vaultCollectionMember = sqliteTable(
       table.collectionId,
       table.membershipId
     ),
+    index("vault_collection_member_membership_idx").on(table.membershipId),
   ]
 )
 
@@ -497,13 +503,17 @@ export const vaultDirectoryCollectionGrant = sqliteTable(
   ]
 )
 
-export const vaultOrgCipher = sqliteTable("vault_org_cipher", {
-  id: text("id").primaryKey(),
-  orgId: text("org_id")
-    .notNull()
-    .references(() => vaultOrganization.id, { onDelete: "cascade" }),
-  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
-})
+export const vaultOrgCipher = sqliteTable(
+  "vault_org_cipher",
+  {
+    id: text("id").primaryKey(),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => vaultOrganization.id, { onDelete: "cascade" }),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [index("vault_org_cipher_org_idx").on(table.orgId)]
+)
 
 export const vaultOrgCipherCollection = sqliteTable(
   "vault_org_cipher_collection",
