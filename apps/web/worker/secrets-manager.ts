@@ -4,11 +4,19 @@ import {
   smAccessToken,
   smMachineAccess,
   smMachineAccount,
+  smOidcTrust,
   smProject,
   smSecret,
 } from "../db/schema/secrets"
 import { authenticatedVaultUser, tokenHash } from "./bitwarden-auth"
 import { getVaultMembership } from "./bitwarden-org"
+import {
+  validateOidcAudience,
+  validateOidcClaims,
+  validateOidcIssuer,
+  validateSubjectPattern,
+  verifyOidcToken,
+} from "./sm-oidc"
 import { vaultRateLimiter } from "./vault-rate-limit"
 
 // Cloudwarden Secrets Manager: the server half. The contract (crypto, routes,
@@ -24,6 +32,7 @@ const LIMITS = {
   secrets: 10_000,
   machineAccounts: 500,
   tokens: 50,
+  oidcTrusts: 50,
 }
 
 type Body = Record<string, unknown>
@@ -103,11 +112,36 @@ const secretBody = (row: typeof smSecret.$inferSelect) => ({
   object: "secret",
 })
 
+function parseClaimsJson(raw: string | null): Record<string, string> | null {
+  if (!raw) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+      return parsed as Record<string, string>
+  } catch {
+    // Stored by our own validator; ignore malformed legacy values safely.
+  }
+  return null
+}
+
+const oidcTrustBody = (row: typeof smOidcTrust.$inferSelect) => ({
+  id: row.id,
+  name: row.name,
+  issuer: row.issuer,
+  audience: row.audience,
+  subjectPattern: row.subjectPattern,
+  claims: parseClaimsJson(row.claimsJson),
+  expiresAt: iso(row.expiresAt),
+  lastUsedDate: iso(row.lastUsedAt),
+  creationDate: row.createdAt.toISOString(),
+  object: "oidcTrust",
+})
+
 async function machineAccountBody(
   db: Db,
   row: typeof smMachineAccount.$inferSelect
 ) {
-  const [access, tokens] = await Promise.all([
+  const [access, tokens, oidcTrusts] = await Promise.all([
     db
       .select()
       .from(smMachineAccess)
@@ -117,6 +151,11 @@ async function machineAccountBody(
       .select()
       .from(smAccessToken)
       .where(eq(smAccessToken.machineAccountId, row.id))
+      .all(),
+    db
+      .select()
+      .from(smOidcTrust)
+      .where(eq(smOidcTrust.machineAccountId, row.id))
       .all(),
   ])
   return {
@@ -130,6 +169,7 @@ async function machineAccountBody(
       write: grant.write,
     })),
     tokens: tokens.map(tokenBody),
+    oidcTrusts: oidcTrusts.map(oidcTrustBody),
     object: "machineAccount",
   }
 }
@@ -185,9 +225,14 @@ function fromBase64Url(text: string) {
   return bytes
 }
 
-async function issueAccessToken(env: CloudflareEnv, tokenId: string) {
+async function issueAccessToken(
+  env: CloudflareEnv,
+  id: string,
+  kind: "token" | "oidc" = "token"
+) {
   const expires = Date.now() + ACCESS_TOKEN_SECONDS * 1000
-  const input = `smv1.${tokenId}.${expires}`
+  const input =
+    kind === "oidc" ? `smv2.oidc.${id}.${expires}` : `smv1.${id}.${expires}`
   const signature = await crypto.subtle.sign(
     "HMAC",
     await signingKey(env),
@@ -196,14 +241,26 @@ async function issueAccessToken(env: CloudflareEnv, tokenId: string) {
   return `${input}.${base64Url(new Uint8Array(signature))}`
 }
 
-/** The token ID an access token speaks for, or null when it is forged, malformed, or expired. */
-async function verifyAccessToken(env: CloudflareEnv, request: Request) {
-  const match =
-    /^Bearer (smv1\.([0-9a-f-]{36})\.(\d{13})\.([A-Za-z0-9_-]+))$/i.exec(
-      request.headers.get("Authorization") ?? ""
+type VerifiedMachineBearer = {
+  kind: "token" | "oidc"
+  id: string
+}
+
+/** The credential an access token speaks for, or null when it is forged, malformed, or expired. */
+async function verifyAccessToken(
+  env: CloudflareEnv,
+  request: Request
+): Promise<VerifiedMachineBearer | null> {
+  const header = request.headers.get("Authorization") ?? ""
+  const v1 =
+    /^Bearer (smv1\.([0-9a-f-]{36})\.(\d{13})\.([A-Za-z0-9_-]+))$/i.exec(header)
+  const v2 =
+    /^Bearer (smv2\.oidc\.([0-9a-f-]{36})\.(\d{13})\.([A-Za-z0-9_-]+))$/i.exec(
+      header
     )
+  const match = v1 ?? v2
   if (!match) return null
-  const [, token, tokenId, expires, signature] = match
+  const [, token, id, expires, signature] = match
   if (Number(expires) <= Date.now()) return null
   let signatureBytes: Uint8Array<ArrayBuffer>
   try {
@@ -217,15 +274,28 @@ async function verifyAccessToken(env: CloudflareEnv, request: Request) {
     signatureBytes,
     new TextEncoder().encode(token!.slice(0, token!.lastIndexOf(".")))
   )
-  return valid ? tokenId!.toLowerCase() : null
+  if (!valid) return null
+  return { kind: v2 ? "oidc" : "token", id: id!.toLowerCase() }
 }
 
-/** The live token row: not revoked (deleted), not expired, its organization not being deleted. */
+/** The live token row: not revoked (deleted), not expired. */
 async function liveToken(db: Db, tokenId: string) {
   const row = await db
     .select()
     .from(smAccessToken)
     .where(eq(smAccessToken.id, tokenId))
+    .get()
+  if (!row || (row.expiresAt && row.expiresAt.getTime() <= Date.now()))
+    return null
+  return row
+}
+
+/** The live OIDC trust row: not revoked (deleted), not expired. */
+async function liveOidcTrust(db: Db, trustId: string) {
+  const row = await db
+    .select()
+    .from(smOidcTrust)
+    .where(eq(smOidcTrust.id, trustId))
     .get()
   if (!row || (row.expiresAt && row.expiresAt.getTime() <= Date.now()))
     return null
@@ -280,16 +350,72 @@ async function machineAuth(
   })
 }
 
+async function machineOidcAuth(
+  request: Request,
+  env: CloudflareEnv,
+  ctx: ExecutionContext,
+  oidcFetcher: typeof fetch
+) {
+  const body = await bodyOf(request)
+  const trustId = uuid(body.trustId, "trustId")
+  if (typeof body.token !== "string" || body.token.length === 0)
+    throw new HttpError(401, "Invalid OIDC token")
+  const limiter = vaultRateLimiter(env)
+  const ip = request.headers.get("CF-Connecting-IP") ?? "unknown"
+  const [perTrust, perIp] = await Promise.all([
+    limiter.consumeRateLimit(`sm-oidc:${trustId}`, 20, 60_000),
+    limiter.consumeRateLimit(`sm-auth-ip:${ip}`, 20, 60_000),
+  ])
+  if (!perTrust.allowed || !perIp.allowed)
+    throw new HttpError(429, "Too many attempts")
+  const db = drizzle(env.DB)
+  const row = await liveOidcTrust(db, trustId)
+  // Uniform 401 so trust IDs and claim mismatch reasons cannot be probed.
+  if (!row) throw new HttpError(401, "Invalid OIDC token")
+  try {
+    await verifyOidcToken(
+      body.token,
+      {
+        issuer: row.issuer,
+        audience: row.audience,
+        subjectPattern: row.subjectPattern,
+        claims: parseClaimsJson(row.claimsJson),
+      },
+      oidcFetcher
+    )
+  } catch {
+    throw new HttpError(401, "Invalid OIDC token")
+  }
+  ctx.waitUntil(
+    db
+      .update(smOidcTrust)
+      .set({ lastUsedAt: new Date() })
+      .where(eq(smOidcTrust.id, trustId))
+      .run()
+      .catch(() => console.error("OIDC trust last-use update failed"))
+  )
+  return json({
+    accessToken: await issueAccessToken(env, trustId, "oidc"),
+    expiresIn: ACCESS_TOKEN_SECONDS,
+    organizationId: row.orgId,
+    encryptedPayload: row.encryptedPayload,
+    object: "machineAuth",
+  })
+}
+
 /** Reads for a machine: only secrets in projects its account has a grant on. */
 async function machineRead(request: Request, env: CloudflareEnv, rest: string) {
-  const tokenId = await verifyAccessToken(env, request)
-  if (!tokenId) throw new HttpError(401, "Invalid or expired access token")
+  const bearer = await verifyAccessToken(env, request)
+  if (!bearer) throw new HttpError(401, "Invalid or expired access token")
   const db = drizzle(env.DB)
-  const token = await liveToken(db, tokenId)
-  if (!token) throw new HttpError(401, "Invalid or expired access token")
+  const credential =
+    bearer.kind === "oidc"
+      ? await liveOidcTrust(db, bearer.id)
+      : await liveToken(db, bearer.id)
+  if (!credential) throw new HttpError(401, "Invalid or expired access token")
   const readable = and(
-    eq(smMachineAccess.machineAccountId, token.machineAccountId),
-    eq(smSecret.orgId, token.orgId)
+    eq(smMachineAccess.machineAccountId, credential.machineAccountId),
+    eq(smSecret.orgId, credential.orgId)
   )
   if (rest === "machine/projects") {
     const rows = await db
@@ -298,8 +424,8 @@ async function machineRead(request: Request, env: CloudflareEnv, rest: string) {
       .innerJoin(smMachineAccess, eq(smMachineAccess.projectId, smProject.id))
       .where(
         and(
-          eq(smMachineAccess.machineAccountId, token.machineAccountId),
-          eq(smProject.orgId, token.orgId)
+          eq(smMachineAccess.machineAccountId, credential.machineAccountId),
+          eq(smProject.orgId, credential.orgId)
         )
       )
       .all()
@@ -439,9 +565,10 @@ async function admin(request: Request, env: CloudflareEnv, rest: string) {
     // In batches: D1 binds at most 100 parameters per query.
     const grants: (typeof smMachineAccess.$inferSelect)[] = []
     const tokens: (typeof smAccessToken.$inferSelect)[] = []
+    const oidcTrusts: (typeof smOidcTrust.$inferSelect)[] = []
     for (let i = 0; i < ids.length; i += 90) {
       const slice = ids.slice(i, i + 90)
-      const [g, t] = await Promise.all([
+      const [g, t, o] = await Promise.all([
         db
           .select()
           .from(smMachineAccess)
@@ -452,9 +579,15 @@ async function admin(request: Request, env: CloudflareEnv, rest: string) {
           .from(smAccessToken)
           .where(inArray(smAccessToken.machineAccountId, slice))
           .all(),
+        db
+          .select()
+          .from(smOidcTrust)
+          .where(inArray(smOidcTrust.machineAccountId, slice))
+          .all(),
       ])
       grants.push(...g)
       tokens.push(...t)
+      oidcTrusts.push(...o)
     }
     return json({
       projects: projects.map(projectBody),
@@ -471,6 +604,9 @@ async function admin(request: Request, env: CloudflareEnv, rest: string) {
         tokens: tokens
           .filter((token) => token.machineAccountId === account.id)
           .map(tokenBody),
+        oidcTrusts: oidcTrusts
+          .filter((trust) => trust.machineAccountId === account.id)
+          .map(oidcTrustBody),
         object: "machineAccount",
       })),
       object: "secretsManager",
@@ -629,13 +765,13 @@ async function admin(request: Request, env: CloudflareEnv, rest: string) {
     )
   }
   const account =
-    /^machine-accounts\/([0-9a-f-]{36})(?:\/(access|tokens)(?:\/([0-9a-f-]{36}))?)?$/i.exec(
+    /^machine-accounts\/([0-9a-f-]{36})(?:\/(access|tokens|oidc-trusts)(?:\/([0-9a-f-]{36}))?)?$/i.exec(
       sub
     )
   if (account) {
     const id = account[1]!.toLowerCase()
     const part = account[2]
-    const tokenId = account[3]?.toLowerCase()
+    const subId = account[3]?.toLowerCase()
     const row = await ownedMachineAccount(db, orgId, id)
     if (!part && method === "PUT") {
       const name = encrypted((await bodyOf(request)).name, "name")!
@@ -651,6 +787,7 @@ async function admin(request: Request, env: CloudflareEnv, rest: string) {
     if (!part && method === "DELETE") {
       await db.batch([
         db.delete(smAccessToken).where(eq(smAccessToken.machineAccountId, id)),
+        db.delete(smOidcTrust).where(eq(smOidcTrust.machineAccountId, id)),
         db
           .delete(smMachineAccess)
           .where(eq(smMachineAccess.machineAccountId, id)),
@@ -658,7 +795,7 @@ async function admin(request: Request, env: CloudflareEnv, rest: string) {
       ])
       return noContent()
     }
-    if (part === "access" && !tokenId && method === "PUT") {
+    if (part === "access" && !subId && method === "PUT") {
       const grants = (await bodyOf(request)).grants
       if (!Array.isArray(grants) || grants.length > LIMITS.projects)
         throw new HttpError(400, "grants must be a list")
@@ -700,7 +837,7 @@ async function admin(request: Request, env: CloudflareEnv, rest: string) {
         await machineAccountBody(db, await ownedMachineAccount(db, orgId, id))
       )
     }
-    if (part === "tokens" && !tokenId && method === "POST") {
+    if (part === "tokens" && !subId && method === "POST") {
       const body = await bodyOf(request)
       const newId = uuid(body.id, "id")
       if (
@@ -766,13 +903,107 @@ async function admin(request: Request, env: CloudflareEnv, rest: string) {
         )
       )
     }
-    if (part === "tokens" && tokenId && method === "DELETE") {
+    if (part === "tokens" && subId && method === "DELETE") {
       await db
         .delete(smAccessToken)
         .where(
           and(
-            eq(smAccessToken.id, tokenId),
+            eq(smAccessToken.id, subId),
             eq(smAccessToken.machineAccountId, row.id)
+          )
+        )
+        .run()
+      return noContent()
+    }
+    if (part === "oidc-trusts" && !subId && method === "POST") {
+      const body = await bodyOf(request)
+      const newId = uuid(body.id, "id")
+      let issuer: string
+      let audience: string
+      let subjectPattern: string
+      let claims: Record<string, string> | null
+      try {
+        issuer = validateOidcIssuer(body.issuer)
+        audience = validateOidcAudience(body.audience)
+        subjectPattern = validateSubjectPattern(body.subjectPattern)
+        claims = validateOidcClaims(body.claims)
+      } catch (error) {
+        throw new HttpError(
+          400,
+          error instanceof Error ? error.message : "Invalid OIDC trust policy"
+        )
+      }
+      let expiresAt: Date | null = null
+      if (body.expiresAt !== null && body.expiresAt !== undefined) {
+        if (
+          typeof body.expiresAt !== "string" ||
+          !Number.isFinite(Date.parse(body.expiresAt))
+        )
+          throw new HttpError(400, "expiresAt must be an ISO time")
+        expiresAt = new Date(body.expiresAt)
+        if (expiresAt.getTime() <= Date.now())
+          throw new HttpError(400, "expiresAt must be in the future")
+      }
+      const existing = await db
+        .select({ n: count() })
+        .from(smOidcTrust)
+        .where(eq(smOidcTrust.machineAccountId, id))
+        .get()
+      if ((existing?.n ?? 0) >= LIMITS.oidcTrusts)
+        throw new HttpError(
+          409,
+          "This machine account has too many OIDC trusts"
+        )
+      const values = {
+        id: newId,
+        machineAccountId: id,
+        orgId,
+        name: encrypted(body.name, "name")!,
+        issuer,
+        audience,
+        subjectPattern,
+        claimsJson: claims ? JSON.stringify(claims) : null,
+        encryptedPayload: encrypted(body.encryptedPayload, "encryptedPayload")!,
+        expiresAt,
+        createdAt: now,
+      }
+      const again = await insertOnce(
+        () => db.insert(smOidcTrust).values(values).run(),
+        () =>
+          db
+            .select()
+            .from(smOidcTrust)
+            .where(
+              and(
+                eq(smOidcTrust.id, newId),
+                eq(smOidcTrust.machineAccountId, id)
+              )
+            )
+            .get()
+      )
+      await db
+        .update(smMachineAccount)
+        .set({ updatedAt: now })
+        .where(eq(smMachineAccount.id, id))
+        .run()
+      return json(
+        oidcTrustBody(
+          again ??
+            (await db
+              .select()
+              .from(smOidcTrust)
+              .where(eq(smOidcTrust.id, newId))
+              .get())!
+        )
+      )
+    }
+    if (part === "oidc-trusts" && subId && method === "DELETE") {
+      await db
+        .delete(smOidcTrust)
+        .where(
+          and(
+            eq(smOidcTrust.id, subId),
+            eq(smOidcTrust.machineAccountId, row.id)
           )
         )
         .run()
@@ -785,12 +1016,15 @@ async function admin(request: Request, env: CloudflareEnv, rest: string) {
 export async function handleSecretsManager(
   request: Request,
   env: CloudflareEnv,
-  ctx: ExecutionContext
+  ctx: ExecutionContext,
+  oidcFetcher: typeof fetch = fetch
 ) {
   const rest = new URL(request.url).pathname.slice(PREFIX.length)
   try {
     if (rest === "auth" && request.method === "POST")
       return await machineAuth(request, env, ctx)
+    if (rest === "auth/oidc" && request.method === "POST")
+      return await machineOidcAuth(request, env, ctx, oidcFetcher)
     if (rest.startsWith("machine/")) {
       if (request.method !== "GET")
         throw new HttpError(405, "Method not allowed")

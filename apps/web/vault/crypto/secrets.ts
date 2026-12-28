@@ -16,6 +16,7 @@ import { keyBytes, symmetricKey, type SymmetricKey } from "./keys.ts"
  */
 
 export const TOKEN_PREFIX = "cw1"
+export const OIDC_KEY_PREFIX = "cwk1"
 
 const toBase64Url = (bytes: Uint8Array) =>
   toBase64(bytes).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "")
@@ -93,6 +94,47 @@ export function parseAccessToken(token: string): ParsedToken {
   if (keyMaterial.length !== 16)
     throw new Error("Not a cloudwarden access token")
   return { tokenId: parts[1]!, clientSecret: parts[2]!, keyMaterial }
+}
+
+/**
+ * A new OIDC trust unwrap key for an organization. `key` is shown to the admin
+ * once; `request` holds only the trust ID and encrypted organization key payload.
+ * Unlike a `cw1` access token, `cwk1` cannot authenticate by itself.
+ */
+export async function createOidcKey(
+  organizationId: string,
+  organizationKey: SymmetricKey
+) {
+  const id = crypto.randomUUID()
+  const keyMaterial = randomBytes(16)
+  const payload = JSON.stringify({
+    organizationId,
+    organizationKey: toBase64(keyBytes(organizationKey)),
+  })
+  return {
+    key: `${OIDC_KEY_PREFIX}.${id}.${toBase64Url(keyMaterial)}`,
+    request: {
+      id,
+      encryptedPayload: await encryptBytes(
+        utf8(payload),
+        await tokenKey(keyMaterial)
+      ),
+    },
+  }
+}
+
+export interface ParsedOidcKey {
+  trustId: string
+  keyMaterial: Uint8Array
+}
+
+export function parseOidcKey(key: string): ParsedOidcKey {
+  const parts = key.trim().split(".")
+  if (parts.length !== 3 || parts[0] !== OIDC_KEY_PREFIX || !parts[1])
+    throw new Error("Not a cloudwarden OIDC key")
+  const keyMaterial = fromBase64Url(parts[2]!)
+  if (keyMaterial.length !== 16) throw new Error("Not a cloudwarden OIDC key")
+  return { trustId: parts[1], keyMaterial }
 }
 
 /** What a reader does after `auth`: recover the organization key from the payload. */

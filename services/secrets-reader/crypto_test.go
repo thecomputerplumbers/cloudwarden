@@ -9,11 +9,13 @@ import (
 )
 
 type vectors struct {
-	OrganizationID   string `json:"organizationId"`
-	OrganizationKey  string `json:"organizationKey"`
-	Token            string `json:"token"`
-	EncryptedPayload string `json:"encryptedPayload"`
-	Secrets          []struct {
+	OrganizationID       string `json:"organizationId"`
+	OrganizationKey      string `json:"organizationKey"`
+	Token                string `json:"token"`
+	EncryptedPayload     string `json:"encryptedPayload"`
+	OidcKey              string `json:"oidcKey"`
+	OidcEncryptedPayload string `json:"oidcEncryptedPayload"`
+	Secrets              []struct {
 		Plaintext string `json:"plaintext"`
 		Encrypted string `json:"encrypted"`
 	} `json:"secrets"`
@@ -142,5 +144,37 @@ func TestParseAccessTokenRejectsMalformed(t *testing.T) {
 	}
 	if _, err := ParseAccessToken("  " + good + "\n"); err != nil {
 		t.Errorf("surrounding whitespace: %v", err)
+	}
+}
+
+func TestParseAndOpenOidcKey(t *testing.T) {
+	v := loadVectors(t)
+	parsed, err := ParseOidcKey("  " + v.OidcKey + "\n")
+	if err != nil {
+		t.Fatalf("parse oidc key: %v", err)
+	}
+	payload, err := OpenPayload(v.OidcEncryptedPayload, parsed.KeyMaterial)
+	if err != nil {
+		t.Fatalf("open oidc payload: %v", err)
+	}
+	if payload.OrganizationID != v.OrganizationID {
+		t.Fatalf("organization %q, want %q", payload.OrganizationID, v.OrganizationID)
+	}
+	raw, _ := base64.StdEncoding.DecodeString(v.OrganizationKey)
+	if string(append(payload.OrganizationKey.Enc, payload.OrganizationKey.Mac...)) != string(raw) {
+		t.Fatal("oidc payload organization key differs")
+	}
+	parts := strings.Split(v.OidcKey, ".")
+	for name, bad := range map[string]string{
+		"empty":          "",
+		"wrong prefix":   "cw1." + strings.Join(parts[1:], "."),
+		"two parts":      strings.Join(parts[:2], "."),
+		"four parts":     v.OidcKey + ".extra",
+		"empty trustId":  "cwk1.." + parts[2],
+		"short material": "cwk1." + parts[1] + ".AAAA",
+	} {
+		if _, err := ParseOidcKey(bad); err == nil {
+			t.Errorf("%s: parsed, want an error", name)
+		}
 	}
 }
