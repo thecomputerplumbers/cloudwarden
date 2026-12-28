@@ -1,7 +1,7 @@
 "use client"
 
 import { useSyncExternalStore } from "react"
-import { createAccessToken } from "./crypto/secrets.ts"
+import { createAccessToken, createOidcKey } from "./crypto/secrets.ts"
 import {
   decryptOptional,
   decryptString,
@@ -47,12 +47,25 @@ export interface AccessTokenInfo {
   creationDate: string
 }
 
+export interface OidcTrustInfo {
+  id: string
+  name: string
+  issuer: string
+  audience: string
+  subjectPattern: string
+  claims: Record<string, string> | null
+  expiresAt: string | null
+  lastUsedDate: string | null
+  creationDate: string
+}
+
 export interface MachineAccount {
   id: string
   name: string
   revisionDate: string
   access: { projectId: string; write: boolean }[]
   tokens: AccessTokenInfo[]
+  oidcTrusts: OidcTrustInfo[]
 }
 
 export interface SmState {
@@ -109,6 +122,14 @@ async function decryptAccount(
         name:
           (await decryptOptional(token.name, key).catch(() => null)) ??
           "Access token",
+      }))
+    ),
+    oidcTrusts: await Promise.all(
+      (raw.oidcTrusts ?? []).map(async (trust) => ({
+        ...trust,
+        name:
+          (await decryptOptional(trust.name, key).catch(() => null)) ??
+          "OIDC trust",
       }))
     ),
   }
@@ -330,6 +351,79 @@ export async function revokeAccessToken(accountId: string, tokenId: string) {
         ? {
             ...entry,
             tokens: entry.tokens.filter((token) => token.id !== tokenId),
+          }
+        : entry
+    ),
+  })
+}
+
+/** Creates an OIDC workload trust. Returns the unwrap key (`cwk1.*`), shown once and never stored. */
+export async function newOidcTrust(
+  accountId: string,
+  input: {
+    name: string
+    issuer: string
+    audience: string
+    subjectPattern: string
+    claims: Record<string, string> | null
+    expiresAt: string | null
+  }
+) {
+  const orgId = currentOrg()
+  const created = await createOidcKey(orgId, organizationKey(orgId))
+  const saved = await sm.createOidcTrust(
+    await sessionToken(),
+    orgId,
+    accountId,
+    {
+      ...created.request,
+      name: await enc(orgId, input.name),
+      issuer: input.issuer,
+      audience: input.audience,
+      subjectPattern: input.subjectPattern,
+      claims: input.claims,
+      expiresAt: input.expiresAt,
+    }
+  )
+  const account = state.machineAccounts.find((entry) => entry.id === accountId)
+  if (account)
+    set({
+      machineAccounts: state.machineAccounts.map((entry) =>
+        entry.id === accountId
+          ? {
+              ...entry,
+              oidcTrusts: [
+                ...entry.oidcTrusts,
+                {
+                  id: saved.id,
+                  name: input.name,
+                  issuer: saved.issuer,
+                  audience: saved.audience,
+                  subjectPattern: saved.subjectPattern,
+                  claims: saved.claims,
+                  expiresAt: saved.expiresAt,
+                  lastUsedDate: saved.lastUsedDate,
+                  creationDate: saved.creationDate,
+                },
+              ],
+            }
+          : entry
+      ),
+    })
+  return created.key
+}
+
+export async function revokeOidcTrust(accountId: string, trustId: string) {
+  const orgId = currentOrg()
+  await sm.revokeOidcTrust(await sessionToken(), orgId, accountId, trustId)
+  set({
+    machineAccounts: state.machineAccounts.map((entry) =>
+      entry.id === accountId
+        ? {
+            ...entry,
+            oidcTrusts: entry.oidcTrusts.filter(
+              (trust) => trust.id !== trustId
+            ),
           }
         : entry
     ),

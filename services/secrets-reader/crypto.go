@@ -103,6 +103,25 @@ func ParseAccessToken(token string) (AccessToken, error) {
 	return AccessToken{TokenID: parts[1], ClientSecret: parts[2], KeyMaterial: material}, nil
 }
 
+// OidcKey is a parsed `cwk1.<trustId>.<keyMaterial>` unwrap key for OIDC auth.
+type OidcKey struct {
+	TrustID     string
+	KeyMaterial []byte
+}
+
+func ParseOidcKey(key string) (OidcKey, error) {
+	invalid := errors.New("not a cloudwarden OIDC key")
+	parts := strings.Split(strings.TrimSpace(key), ".")
+	if len(parts) != 3 || parts[0] != "cwk1" || parts[1] == "" {
+		return OidcKey{}, invalid
+	}
+	material, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || len(material) != 16 {
+		return OidcKey{}, invalid
+	}
+	return OidcKey{TrustID: parts[1], KeyMaterial: material}, nil
+}
+
 // TokenKey derives the 64-byte token key from the token's key material.
 func TokenKey(keyMaterial []byte) (SymmetricKey, error) {
 	raw, err := hkdf.Key(sha256.New, keyMaterial, []byte("cloudwarden-sm-access-token"), "sm-access-token-key", 64)
