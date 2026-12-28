@@ -4,12 +4,16 @@
 import { writeFileSync } from "node:fs"
 import { encryptString } from "../../../apps/web/vault/crypto/enc-string.ts"
 import { symmetricKey } from "../../../apps/web/vault/crypto/keys.ts"
-import { createAccessToken } from "../../../apps/web/vault/crypto/secrets.ts"
+import {
+  createAccessToken,
+  createOidcKey,
+} from "../../../apps/web/vault/crypto/secrets.ts"
 
 const organizationId = "5c0f4f2a-6f0e-4a8e-9d3b-2f1a7c9e0b11"
 const orgKeyBytes = crypto.getRandomValues(new Uint8Array(64))
 const orgKey = symmetricKey(orgKeyBytes)
 const { token, request } = await createAccessToken(organizationId, orgKey)
+const oidc = await createOidcKey(organizationId, orgKey)
 const plaintexts = [
   "postgres://prod:s3cr3t@postgres-01:5432/app",
   "sk_live_ünïcode_✓ 日本語 🔐",
@@ -32,6 +36,8 @@ writeFileSync(
       organizationKey: Buffer.from(orgKeyBytes).toString("base64"),
       token,
       encryptedPayload: request.encryptedPayload,
+      oidcKey: oidc.key,
+      oidcEncryptedPayload: oidc.request.encryptedPayload,
       secrets,
     },
     null,

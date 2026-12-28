@@ -32,6 +32,18 @@ export interface RawToken {
   creationDate: string
 }
 
+export interface RawOidcTrust {
+  id: string
+  name: string
+  issuer: string
+  audience: string
+  subjectPattern: string
+  claims: Record<string, string> | null
+  expiresAt: string | null
+  lastUsedDate: string | null
+  creationDate: string
+}
+
 export interface RawMachineAccount {
   id: string
   organizationId: string
@@ -40,6 +52,7 @@ export interface RawMachineAccount {
   revisionDate: string
   access: { projectId: string; write: boolean }[]
   tokens: RawToken[]
+  oidcTrusts: RawOidcTrust[]
 }
 
 export interface RawOverview {
@@ -185,5 +198,39 @@ export const revokeToken = (
   request<null>(
     token,
     `${org(orgId)}/machine-accounts/${id}/tokens/${tokenId}`,
+    "DELETE"
+  )
+
+export const createOidcTrust = (
+  token: string,
+  orgId: string,
+  id: string,
+  body: {
+    id: string
+    name: string
+    issuer: string
+    audience: string
+    subjectPattern: string
+    claims: Record<string, string> | null
+    encryptedPayload: string
+    expiresAt: string | null
+  }
+) =>
+  request<RawOidcTrust>(
+    token,
+    `${org(orgId)}/machine-accounts/${id}/oidc-trusts`,
+    "POST",
+    body
+  )
+
+export const revokeOidcTrust = (
+  token: string,
+  orgId: string,
+  id: string,
+  trustId: string
+) =>
+  request<null>(
+    token,
+    `${org(orgId)}/machine-accounts/${id}/oidc-trusts/${trustId}`,
     "DELETE"
   )

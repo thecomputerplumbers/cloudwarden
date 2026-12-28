@@ -34,6 +34,8 @@ anything is decrypted.
 | machine account name               | the organization key  |
 | access token name                  | the organization key  |
 | access token payload               | the token key (below) |
+| OIDC trust name                    | the organization key  |
+| OIDC trust payload                 | the token key (below) |
 
 The organization key is the organization's existing 64-byte symmetric key,
 which every member already holds (wrapped with their RSA public key).
@@ -67,6 +69,37 @@ server stops it from authenticating; anyone who saw a token and the ciphertext
 could still decrypt that ciphertext, so a leaked token also calls for rotating
 the secrets it could read, as with any secrets manager.
 
+### OIDC trusts (workload identity federation)
+
+An OIDC trust replaces the long-lived `clientSecret` with a short-lived signed
+OIDC JWT (for example, GitHub Actions `id-token: write` or a Kubernetes
+projected service account token), while keeping Cloudwarden zero-knowledge:
+
+1. `trustId`: a random UUID v4.
+2. `keyMaterial`: 16 random bytes (never sent to the server).
+3. The **token key** and **payload** are derived and encrypted identically to
+   access tokens above (`HKDF-SHA256` with the same salt and info, encrypting
+   `{"organizationId":"<id>","organizationKey":"<base64>"}` as a type 2 string).
+4. The browser sends the server `trustId`, the encrypted name, `issuer` (HTTPS
+   OIDC issuer URL without a trailing slash), `audience` (expected `aud`
+   claim), `subjectPattern` (expected `sub` claim, exact or `*` wildcard, never
+   bare `*`), optional `claims` (extra claim matchers), `encryptedPayload`, and
+   an optional expiry.
+5. The admin is shown the non-authenticating unwrap key once:
+
+   ```
+   cwk1.<trustId>.<keyMaterial as base64url, no padding>
+   ```
+
+By itself, `cwk1` cannot authenticate or read any ciphertext. To obtain a
+short-lived bearer token and `encryptedPayload`, the workload exchanges a live
+OIDC JWT at `POST /api/cloudwarden/sm/auth/oidc`. Cloudwarden verifies the JWT
+against the issuer's OIDC discovery document and JWKS (`RS256`/`ES256`/`PS256`/`EdDSA`),
+enforces `iss`, `aud`, `exp` (max 24h lifetime), `nbf`, `sub`, and every
+configured claim matcher, and returns the same `{ accessToken, expiresIn,
+organizationId, encryptedPayload }` response as `POST /auth`. Revoking the
+OIDC trust invalidates its issued bearer tokens immediately.
+
 ## Server API
 
 All routes are under `/api/cloudwarden/sm/`, return JSON with
@@ -79,21 +112,23 @@ The caller must be a confirmed owner or admin (role 0 or 1) of the
 organization. IDs are UUIDs; every encrypted field is a type 2 string of at most
 100,000 characters.
 
-| Method | Path                                                  | Body                                                    | Returns                                          |
-| ------ | ----------------------------------------------------- | ------------------------------------------------------- | ------------------------------------------------ |
-| GET    | `orgs/{orgId}`                                        |                                                         | `{ projects, secrets, machineAccounts }` (below) |
-| POST   | `orgs/{orgId}/projects`                               | `{ id, name }`                                          | the project                                      |
-| PUT    | `orgs/{orgId}/projects/{id}`                          | `{ name }`                                              | the project                                      |
-| DELETE | `orgs/{orgId}/projects/{id}`                          |                                                         | 204; 409 if it still has secrets                 |
-| POST   | `orgs/{orgId}/secrets`                                | `{ id, projectId, key, value, note }`                   | the secret                                       |
-| PUT    | `orgs/{orgId}/secrets/{id}`                           | `{ projectId, key, value, note }`                       | the secret                                       |
-| DELETE | `orgs/{orgId}/secrets/{id}`                           |                                                         | 204                                              |
-| POST   | `orgs/{orgId}/machine-accounts`                       | `{ id, name }`                                          | the machine account                              |
-| PUT    | `orgs/{orgId}/machine-accounts/{id}`                  | `{ name }`                                              | the machine account                              |
-| DELETE | `orgs/{orgId}/machine-accounts/{id}`                  |                                                         | 204 (its access and tokens go too)               |
-| PUT    | `orgs/{orgId}/machine-accounts/{id}/access`           | `{ grants: [{ projectId, write }] }`                    | the machine account                              |
-| POST   | `orgs/{orgId}/machine-accounts/{id}/tokens`           | `{ id, name, secretHash, encryptedPayload, expiresAt }` | the token (no secrets)                           |
-| DELETE | `orgs/{orgId}/machine-accounts/{id}/tokens/{tokenId}` |                                                         | 204                                              |
+| Method | Path                                                       | Body                                                                                  | Returns                                          |
+| ------ | ---------------------------------------------------------- | ------------------------------------------------------------------------------------- | ------------------------------------------------ |
+| GET    | `orgs/{orgId}`                                             |                                                                                       | `{ projects, secrets, machineAccounts }` (below) |
+| POST   | `orgs/{orgId}/projects`                                    | `{ id, name }`                                                                        | the project                                      |
+| PUT    | `orgs/{orgId}/projects/{id}`                               | `{ name }`                                                                            | the project                                      |
+| DELETE | `orgs/{orgId}/projects/{id}`                               |                                                                                       | 204; 409 if it still has secrets                 |
+| POST   | `orgs/{orgId}/secrets`                                     | `{ id, projectId, key, value, note }`                                                 | the secret                                       |
+| PUT    | `orgs/{orgId}/secrets/{id}`                                | `{ projectId, key, value, note }`                                                     | the secret                                       |
+| DELETE | `orgs/{orgId}/secrets/{id}`                                |                                                                                       | 204                                              |
+| POST   | `orgs/{orgId}/machine-accounts`                            | `{ id, name }`                                                                        | the machine account                              |
+| PUT    | `orgs/{orgId}/machine-accounts/{id}`                       | `{ name }`                                                                            | the machine account                              |
+| DELETE | `orgs/{orgId}/machine-accounts/{id}`                       |                                                                                       | 204 (its access and tokens go too)               |
+| PUT    | `orgs/{orgId}/machine-accounts/{id}/access`                | `{ grants: [{ projectId, write }] }`                                                  | the machine account                              |
+| POST   | `orgs/{orgId}/machine-accounts/{id}/tokens`                | `{ id, name, secretHash, encryptedPayload, expiresAt }`                               | the token (no secrets)                           |
+| DELETE | `orgs/{orgId}/machine-accounts/{id}/tokens/{tokenId}`      |                                                                                       | 204                                              |
+| POST   | `orgs/{orgId}/machine-accounts/{id}/oidc-trusts`           | `{ id, name, issuer, audience, subjectPattern, claims, encryptedPayload, expiresAt }` | the OIDC trust                                   |
+| DELETE | `orgs/{orgId}/machine-accounts/{id}/oidc-trusts/{trustId}` |                                                                                       | 204                                              |
 
 `id` in a POST is chosen by the client (a UUID v4), so a retried create is not
 a second object. `note` and `expiresAt` may be null; `expiresAt` is an ISO 8601
@@ -127,24 +162,36 @@ type MachineAccount = {
     lastUsedDate: string | null
     creationDate
   }[]
+  oidcTrusts: {
+    id
+    name
+    issuer: string
+    audience: string
+    subjectPattern: string
+    claims: Record<string, string> | null
+    expiresAt: string | null
+    lastUsedDate: string | null
+    creationDate
+  }[]
 }
 ```
 
-### Machine routes (access token)
+### Machine routes (access token or OIDC)
 
 | Method | Path                   | Auth                             | Returns                                                                      |
 | ------ | ---------------------- | -------------------------------- | ---------------------------------------------------------------------------- |
 | POST   | `auth`                 | body `{ tokenId, clientSecret }` | `{ accessToken, expiresIn, organizationId, encryptedPayload }`               |
+| POST   | `auth/oidc`            | body `{ trustId, token }`        | `{ accessToken, expiresIn, organizationId, encryptedPayload }`               |
 | GET    | `machine/projects`     | `Bearer <accessToken>`           | `{ data: Project[] }` the account can read                                   |
 | GET    | `machine/secrets`      | `Bearer <accessToken>`           | `{ data: Secret[] }` in projects the account can read; `?projectId=` narrows |
 | GET    | `machine/secrets/{id}` | `Bearer <accessToken>`           | the secret, or 404 if not readable                                           |
 
-`auth` is rate limited per token and per client IP (20 a minute), fails with
-401 for an unknown, revoked, or expired token or a wrong secret, and records
-the token's last use. `accessToken` is valid for `expiresIn` seconds (600);
-readers re-authenticate when it expires. Access is checked on every request,
-so revoking a token or a grant takes effect within one access token lifetime
-at most, and immediately for new authentications.
+`auth` and `auth/oidc` are rate limited per credential and per client IP (20 a
+minute), fail with 401 for an unknown, revoked, expired, or invalid credential,
+and record its last use. `accessToken` is valid for `expiresIn` seconds (600);
+readers re-authenticate when it expires. Access and revocation are checked on
+every request, so revoking a token, OIDC trust, or project grant takes effect
+immediately.
 
 ## In-cluster reader
 

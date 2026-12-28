@@ -22,6 +22,7 @@ import {
   NameDialog,
   SecretEditor,
 } from "./dialogs.tsx"
+import { OidcTrustDialog } from "./oidc-dialog.tsx"
 import { TokenDialog } from "./token-dialog.tsx"
 
 const when = (iso: string | null) =>
@@ -222,7 +223,13 @@ export function MachineAccountDetail({
   onBack: () => void
 }) {
   const [dialog, setDialog] = useState<
-    "rename" | "delete" | "token" | { revoke: string } | null
+    | "rename"
+    | "delete"
+    | "token"
+    | "oidc"
+    | { revoke: string }
+    | { revokeOidc: string }
+    | null
   >(null)
   const [levels, setLevels] = useState<Record<string, Level>>(() =>
     levelsOf(account)
@@ -237,8 +244,12 @@ export function MachineAccountDetail({
       (levels[project.id] ?? "none") !== (saved[project.id] ?? "none")
   )
   const revoking =
-    typeof dialog === "object" && dialog
+    typeof dialog === "object" && dialog && "revoke" in dialog
       ? account.tokens.find((token) => token.id === dialog.revoke)
+      : undefined
+  const revokingOidc =
+    typeof dialog === "object" && dialog && "revokeOidc" in dialog
+      ? account.oidcTrusts.find((trust) => trust.id === dialog.revokeOidc)
       : undefined
 
   async function saveAccess() {
@@ -266,7 +277,7 @@ export function MachineAccountDetail({
         <Title
           icon={<BotIcon className="size-5" />}
           title={account.name}
-          subtitle={`${account.access.length} project${account.access.length === 1 ? "" : "s"} · ${account.tokens.length} token${account.tokens.length === 1 ? "" : "s"}`}
+          subtitle={`${account.access.length} project${account.access.length === 1 ? "" : "s"} · ${account.tokens.length} token${account.tokens.length === 1 ? "" : "s"} · ${account.oidcTrusts.length} OIDC trust${account.oidcTrusts.length === 1 ? "" : "s"}`}
         />
       }
       actions={
@@ -420,6 +431,65 @@ export function MachineAccountDetail({
         </div>
       </section>
 
+      <section className="space-y-2">
+        <div className="flex items-end justify-between gap-3 px-1">
+          <div>
+            <h2 className="text-sm font-semibold">OIDC trusts</h2>
+            <p className="text-xs text-muted-foreground">
+              Short-lived federated auth for GitHub Actions and other OIDC
+              workloads.
+            </p>
+          </div>
+          <Button size="sm" variant="outline" onClick={() => setDialog("oidc")}>
+            <PlusIcon /> New OIDC trust
+          </Button>
+        </div>
+        <div className="divide-y overflow-hidden rounded-md border bg-card">
+          {account.oidcTrusts.map((trust) => {
+            const expired =
+              trust.expiresAt && new Date(trust.expiresAt).getTime() < now
+            return (
+              <div
+                key={trust.id}
+                className="flex items-center gap-3 px-4 py-2.5"
+              >
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-sm font-medium">{trust.name}</p>
+                  <p className="truncate font-mono text-xs text-muted-foreground">
+                    {trust.issuer} · sub={trust.subjectPattern}
+                  </p>
+                  <p className="truncate text-xs text-muted-foreground">
+                    aud={trust.audience} ·{" "}
+                    {trust.lastUsedDate
+                      ? `last used ${when(trust.lastUsedDate)}`
+                      : "never used"}{" "}
+                    ·{" "}
+                    <span className={cn(expired && "text-destructive")}>
+                      {trust.expiresAt
+                        ? `${expired ? "expired" : "expires"} ${when(trust.expiresAt)}`
+                        : "no expiry"}
+                    </span>
+                  </p>
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setDialog({ revokeOidc: trust.id })}
+                >
+                  Revoke
+                </Button>
+              </div>
+            )
+          })}
+          {!account.oidcTrusts.length && (
+            <p className="px-4 py-6 text-center text-sm text-muted-foreground">
+              No OIDC trusts yet. Add one to mount secrets in CI with
+              short-lived tokens.
+            </p>
+          )}
+        </div>
+      </section>
+
       {dialog === "rename" && (
         <NameDialog
           title="Rename machine account"
@@ -450,12 +520,24 @@ export function MachineAccountDetail({
           onClose={() => setDialog(null)}
         />
       )}
+      {dialog === "oidc" && (
+        <OidcTrustDialog account={account} onClose={() => setDialog(null)} />
+      )}
       {revoking && (
         <ConfirmDialog
           title={`Revoke ${revoking.name}?`}
           body="It stops working immediately. Machines using it need a new token."
           confirmLabel="Revoke token"
           onConfirm={() => secrets.revokeAccessToken(account.id, revoking.id)}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {revokingOidc && (
+        <ConfirmDialog
+          title={`Revoke ${revokingOidc.name}?`}
+          body="Workloads authenticating with this OIDC trust will stop working immediately."
+          confirmLabel="Revoke trust"
+          onConfirm={() => secrets.revokeOidcTrust(account.id, revokingOidc.id)}
           onClose={() => setDialog(null)}
         />
       )}

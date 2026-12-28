@@ -99,3 +99,32 @@ export const smAccessToken = sqliteTable(
   },
   (table) => [index("sm_access_token_machine_idx").on(table.machineAccountId)]
 )
+
+/**
+ * OIDC workload identity trust for a machine account (docs/secrets-manager.md).
+ * Replaces a static clientSecret with a verified short-lived OIDC JWT while
+ * keeping the organization key encrypted under keyMaterial that never reaches
+ * the server.
+ */
+export const smOidcTrust = sqliteTable(
+  "sm_oidc_trust",
+  {
+    id: text("id").primaryKey(),
+    machineAccountId: text("machine_account_id")
+      .notNull()
+      .references(() => smMachineAccount.id, { onDelete: "cascade" }),
+    orgId: text("org_id")
+      .notNull()
+      .references(() => vaultOrganization.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    issuer: text("issuer").notNull(),
+    audience: text("audience").notNull(),
+    subjectPattern: text("subject_pattern").notNull(),
+    claimsJson: text("claims_json"),
+    encryptedPayload: text("encrypted_payload").notNull(),
+    expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
+    lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => [index("sm_oidc_trust_machine_idx").on(table.machineAccountId)]
+)

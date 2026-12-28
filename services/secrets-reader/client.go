@@ -22,10 +22,17 @@ type Secret struct {
 	Value     string
 }
 
+// OidcSource supplies a fresh short-lived OIDC JWT on each authentication.
+type OidcSource struct {
+	Key        OidcKey
+	ReadToken  func(ctx context.Context) (string, error)
+}
+
 // Client talks to cloudwarden's machine routes and keeps a decrypted cache.
 type Client struct {
 	baseURL string
 	token   AccessToken
+	oidc    *OidcSource
 	http    *http.Client
 	ttl     time.Duration
 	log     *slog.Logger
@@ -49,6 +56,17 @@ func NewClient(baseURL string, token AccessToken, ttl time.Duration, log *slog.L
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		token:   token,
+		http:    &http.Client{Timeout: 15 * time.Second},
+		ttl:     ttl,
+		log:     log,
+		now:     time.Now,
+	}
+}
+
+func NewOidcClient(baseURL string, oidc OidcSource, ttl time.Duration, log *slog.Logger) *Client {
+	return &Client{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		oidc:    &oidc,
 		http:    &http.Client{Timeout: 15 * time.Second},
 		ttl:     ttl,
 		log:     log,
@@ -97,8 +115,8 @@ func (c *Client) do(ctx context.Context, method, path, bearer string, body any, 
 	return json.Unmarshal(data, out)
 }
 
-// authenticate exchanges the access token for a short-lived bearer and opens
-// the payload to recover the organization key.
+// authenticate exchanges the access token or OIDC JWT for a short-lived bearer
+// and opens the payload to recover the organization key.
 func (c *Client) authenticate(ctx context.Context) error {
 	var response struct {
 		AccessToken      string `json:"accessToken"`
@@ -106,14 +124,31 @@ func (c *Client) authenticate(ctx context.Context) error {
 		OrganizationID   string `json:"organizationId"`
 		EncryptedPayload string `json:"encryptedPayload"`
 	}
-	err := c.do(ctx, http.MethodPost, "/api/cloudwarden/sm/auth", "", map[string]string{
-		"tokenId":      c.token.TokenID,
-		"clientSecret": c.token.ClientSecret,
-	}, &response)
-	if err != nil {
-		return fmt.Errorf("authenticate: %w", err)
+	var keyMaterial []byte
+	if c.oidc != nil {
+		jwt, err := c.oidc.ReadToken(ctx)
+		if err != nil {
+			return fmt.Errorf("read OIDC token: %w", err)
+		}
+		err = c.do(ctx, http.MethodPost, "/api/cloudwarden/sm/auth/oidc", "", map[string]string{
+			"trustId": c.oidc.Key.TrustID,
+			"token":   strings.TrimSpace(jwt),
+		}, &response)
+		if err != nil {
+			return fmt.Errorf("authenticate: %w", err)
+		}
+		keyMaterial = c.oidc.Key.KeyMaterial
+	} else {
+		err := c.do(ctx, http.MethodPost, "/api/cloudwarden/sm/auth", "", map[string]string{
+			"tokenId":      c.token.TokenID,
+			"clientSecret": c.token.ClientSecret,
+		}, &response)
+		if err != nil {
+			return fmt.Errorf("authenticate: %w", err)
+		}
+		keyMaterial = c.token.KeyMaterial
 	}
-	payload, err := OpenPayload(response.EncryptedPayload, c.token.KeyMaterial)
+	payload, err := OpenPayload(response.EncryptedPayload, keyMaterial)
 	if err != nil {
 		return fmt.Errorf("open access token payload: %w", err)
 	}
