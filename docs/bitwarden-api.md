@@ -125,7 +125,8 @@ through sync.
 
 Personal vault import accepts the web client's encrypted folders, ciphers, and
 folder relationships in one Durable Object transaction; existing folder IDs
-are reused when they belong to the account. Browser CSV import and unencrypted
+are reused when they belong to the account. One request may carry 10,000 ciphers
+and 25,000,000 characters. Browser CSV import and unencrypted
 JSON export were exercised locally in isolated Chrome; the exported JSON
 contained the imported folder and both personal items. Other export formats
 and server-side export remain unverified.

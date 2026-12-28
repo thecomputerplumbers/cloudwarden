@@ -1493,15 +1493,17 @@ assert.equal(
   200
 )
 // Sync once made a Durable Object call per cipher, so a vault of a few hundred
-// items timed out the Android client.
+// items timed out the Android client. Bitwarden's apps also import a whole vault
+// in one request, which was refused above 1,000 items or 1,000,000 characters.
 const beforeBulk = (await authorized("/api/sync")).body.ciphers.length
 assert.equal(
   (
     await authorized("/api/ciphers/import", "POST", {
       folders: [],
-      ciphers: Array.from({ length: 300 }, (_, index) => ({
+      ciphers: Array.from({ length: 1200 }, (_, index) => ({
         type: 1,
         name: `2.bulk-${index}`,
+        notes: `2.${"n".repeat(1000)}`,
       })),
       folderRelationships: [],
     })
@@ -1510,7 +1512,7 @@ assert.equal(
 )
 const bulkSync = await authorized("/api/sync")
 assert.equal(bulkSync.status, 200)
-assert.equal(bulkSync.body.ciphers.length, beforeBulk + 300)
+assert.equal(bulkSync.body.ciphers.length, beforeBulk + 1200)
 const reused = await authorized("/api/sync")
 assert.equal(reused.body.folders.length, imported.body.folders.length)
 assert.equal(

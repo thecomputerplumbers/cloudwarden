@@ -677,7 +677,9 @@ export async function personalVault() {
   return { items, folders: state.folders }
 }
 
+// One import request: at most this many items, and about this much encrypted text.
 const IMPORT_BATCH = 1000
+const IMPORT_BATCH_CHARS = 5_000_000
 
 /**
  * Imports items into the personal vault, creating the folders they name
@@ -705,18 +707,38 @@ export async function importItems(items: ImportedItem[]) {
       name: await encryptString(name, keys.userKey),
     }))
   )
-  for (let start = 0; start < items.length; start += IMPORT_BATCH) {
-    const batch = items.slice(start, start + IMPORT_BATCH)
-    const ciphers = await Promise.all(
-      batch.map((item) => encryptDraft(item.draft, keys))
-    )
-    await api.importVault(await token(), {
-      ciphers,
+  type Encrypted = {
+    body: Record<string, unknown>
+    folder: ImportedItem["folder"]
+  }
+  const send = async (batch: Encrypted[]) =>
+    api.importVault(await token(), {
+      ciphers: batch.map((entry) => entry.body),
       folders,
-      folderRelationships: batch.flatMap((item, key) =>
-        item.folder ? [{ key, value: folderIndex.get(item.folder)! }] : []
+      folderRelationships: batch.flatMap((entry, key) =>
+        entry.folder ? [{ key, value: folderIndex.get(entry.folder)! }] : []
       ),
     })
+  for (let start = 0; start < items.length; start += IMPORT_BATCH) {
+    const encrypted = await Promise.all(
+      items.slice(start, start + IMPORT_BATCH).map(async (item) => ({
+        body: await encryptDraft(item.draft, keys),
+        folder: item.folder,
+      }))
+    )
+    let batch: Encrypted[] = []
+    let size = 0
+    for (const entry of encrypted) {
+      const length = JSON.stringify(entry.body).length
+      if (batch.length && size + length > IMPORT_BATCH_CHARS) {
+        await send(batch)
+        batch = []
+        size = 0
+      }
+      batch.push(entry)
+      size += length
+    }
+    await send(batch)
   }
   await resync()
 }
