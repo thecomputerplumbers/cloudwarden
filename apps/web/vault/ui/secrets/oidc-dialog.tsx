@@ -65,14 +65,11 @@ permissions:
 
 steps:
   - name: Mount secrets from Cloudwarden (OIDC)
-    env:
-      CLOUDWARDEN_URL: ${origin}
-      CLOUDWARDEN_OIDC_AUDIENCE: ${audience}
-      CLOUDWARDEN_OIDC_KEY: \${{ secrets.CLOUDWARDEN_OIDC_KEY }}
-    run: |
-      # Request a short-lived GitHub OIDC JWT and exchange it at
-      # POST ${origin}/api/cloudwarden/sm/auth/oidc
-      bun scripts/cloudwarden-sm.ts --github-env
+    uses: thecomputerplumbers/cloudwarden/actions/mount-secrets@main
+    with:
+      url: ${origin}
+      audience: ${audience}
+      oidc-key: \${{ secrets.CLOUDWARDEN_OIDC_KEY }}
 `
 }
 

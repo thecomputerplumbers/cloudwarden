@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process"
 import { randomBytes as nodeRandomBytes } from "node:crypto"
 import { appendFileSync, readFileSync } from "node:fs"
 import { unlockAccount } from "../../web/vault/crypto/account.ts"
@@ -157,6 +158,30 @@ function parseExpires(raw: string | undefined): string | null {
       `Invalid --expires value "${raw}" (use e.g. 90d, 24h, or ISO timestamp)`
     )
   return new Date(parsed).toISOString()
+}
+
+function parseDotenv(raw: string): Array<{ key: string; value: string }> {
+  const out: Array<{ key: string; value: string }> = []
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (!trimmed || trimmed.startsWith("#")) continue
+    const line = trimmed.startsWith("export ")
+      ? trimmed.slice("export ".length).trim()
+      : trimmed
+    const eq = line.indexOf("=")
+    if (eq <= 0) continue
+    const key = line.slice(0, eq).trim()
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue
+    let val = line.slice(eq + 1).trim()
+    if (
+      (val.startsWith('"') && val.endsWith('"')) ||
+      (val.startsWith("'") && val.endsWith("'"))
+    ) {
+      val = val.slice(1, -1)
+    }
+    out.push({ key, value: val })
+  }
+  return out
 }
 
 function parseClaims(entries: string[]): Record<string, string> | null {
@@ -928,6 +953,61 @@ async function cmdSm(args: ParsedArgs) {
       )
       return
     }
+    if (action === "import") {
+      const filePath = args.positionals[3]
+      const projRef = flag(args, "project")
+      if (!filePath || !projRef)
+        throw new Error(
+          "Usage: cw sm secrets import <dotenv-file> --project <P>"
+        )
+      const entries = parseDotenv(readFileSync(filePath, "utf8"))
+      if (!entries.length) throw new Error(`No secrets found in ${filePath}`)
+      const { projects, secrets } = await loadDecryptedOverview(
+        session,
+        orgId,
+        orgKey
+      )
+      const proj = resolveNamed(projects, projRef, "project")
+      const existingByKey = new Map(
+        secrets
+          .filter((s) => s.projectId === proj.id)
+          .map((s) => [s.key, s] as const)
+      )
+      const results: Array<{ key: string; updated: boolean }> = []
+      for (const { key, value } of entries) {
+        const existing = existingByKey.get(key)
+        const encBody = {
+          projectId: proj.id,
+          key: await encryptString(key, orgKey),
+          value: await encryptString(value, orgKey),
+          note: null,
+        }
+        if (existing) {
+          await smRequest<RawSecret>(
+            session.url,
+            session.accessToken,
+            `${base}/secrets/${existing.id}`,
+            "PUT",
+            encBody
+          )
+        } else {
+          await smRequest<RawSecret>(
+            session.url,
+            session.accessToken,
+            `${base}/secrets`,
+            "POST",
+            { id: crypto.randomUUID(), ...encBody }
+          )
+        }
+        results.push({ key, updated: Boolean(existing) })
+      }
+      printOut(args, { project: proj.name, imported: results }, () =>
+        console.log(
+          `Imported ${results.length} secret(s) into ${proj.name}: ${results.map((r) => r.key).join(", ")}`
+        )
+      )
+      return
+    }
     throw new Error(`Unknown secrets action: ${action}`)
   }
 
@@ -1321,6 +1401,93 @@ async function cmdMount(args: ParsedArgs) {
   }
 }
 
+async function cmdRun(args: ParsedArgs) {
+  const cmdParts = args.positionals.slice(1)
+  if (!cmdParts.length) {
+    throw new Error("Usage: cw run [--project P] -- <command> [args...]")
+  }
+  const projRef = flag(args, "project") ?? process.env.CLOUDWARDEN_SM_PROJECT_ID
+  const secretsMap: Record<string, string> = {}
+
+  if (
+    process.env.CLOUDWARDEN_OIDC_KEY?.trim() ||
+    process.env.CLOUDWARDEN_SM_TOKEN?.trim() ||
+    process.env.CLOUDWARDEN_ACCESS_TOKEN?.trim()
+  ) {
+    const url = (
+      flag(args, "url") ??
+      process.env.CLOUDWARDEN_URL ??
+      process.env.CW_URL ??
+      DEFAULT_URL
+    ).replace(/\/+$/, "")
+    const oidcKey = process.env.CLOUDWARDEN_OIDC_KEY?.trim()
+    const staticToken = (
+      process.env.CLOUDWARDEN_SM_TOKEN ??
+      process.env.CLOUDWARDEN_ACCESS_TOKEN ??
+      ""
+    ).trim()
+    let auth
+    let keyMaterial: Uint8Array
+    if (oidcKey) {
+      const parsed = parseOidcKey(oidcKey)
+      keyMaterial = parsed.keyMaterial
+      let jwt = process.env.CLOUDWARDEN_OIDC_TOKEN?.trim() ?? ""
+      const tokenFile =
+        flag(args, "oidc-token-file") ?? process.env.CLOUDWARDEN_OIDC_TOKEN_FILE
+      if (!jwt && tokenFile) jwt = readFileSync(tokenFile, "utf8").trim()
+      if (!jwt) {
+        const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL ?? ""
+        const reqToken = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? ""
+        if (!reqUrl || !reqToken)
+          throw new Error("No OIDC JWT source available for cw run")
+        const audience =
+          flag(args, "audience") ?? process.env.CLOUDWARDEN_OIDC_AUDIENCE ?? url
+        jwt = await requestGithubOidcJwt(reqUrl, reqToken, audience)
+      }
+      auth = await smMachineAuthOidc(url, parsed.trustId, jwt)
+    } else {
+      const parsed = parseAccessToken(staticToken)
+      keyMaterial = parsed.keyMaterial
+      auth = await smMachineAuthToken(url, parsed.tokenId, parsed.clientSecret)
+    }
+    const opened = await openPayload(auth.encryptedPayload, keyMaterial)
+    const list = await smMachineListSecrets(url, auth.accessToken, projRef)
+    for (const item of list.data) {
+      const k = await decryptString(item.key, opened.organizationKey)
+      secretsMap[k] = await decryptString(item.value, opened.organizationKey)
+    }
+  } else {
+    if (!projRef) {
+      throw new Error(
+        "Pass --project <name|id> when running with a user session"
+      )
+    }
+    const { session, orgId, orgKey } = await requireUnlocked(args)
+    const { projects, secrets } = await loadDecryptedOverview(
+      session,
+      orgId,
+      orgKey
+    )
+    const proj = resolveNamed(projects, projRef, "project")
+    for (const s of secrets) {
+      if (s.projectId === proj.id) secretsMap[s.key] = s.value
+    }
+  }
+
+  const exitCode = await new Promise<number>((resolveCode, rejectCode) => {
+    const child = spawn(cmdParts[0]!, cmdParts.slice(1), {
+      stdio: "inherit",
+      env: { ...process.env, ...secretsMap },
+    })
+    child.on("error", rejectCode)
+    child.on("exit", (code, signal) => {
+      if (signal) resolveCode(128)
+      else resolveCode(code ?? 0)
+    })
+  })
+  process.exit(exitCode)
+}
+
 function printHelp() {
   console.log(`cw — Cloudwarden zero-knowledge CLI
 
@@ -1336,6 +1503,7 @@ Secrets Manager (end-to-end encrypted):
   cw sm secrets  list [--project P] [--values]
                  get <key> [--project P]
                  set <key> [<value>] --project <P> [--value-file PATH | --base64-file PATH | --stdin] [--note TEXT]
+                 import <dotenv-file> --project <P>
                  delete <key|id> [--project P]
   cw sm machines list | create <name> | rename <machine> <newName> | delete <machine>
                  grant <machine> --project <P> [--write]
@@ -1347,7 +1515,8 @@ Secrets Manager (end-to-end encrypted):
                  create <machine> --name <name> --issuer <https://...> --subject <pattern> [--audience AUD] [--claim k=v]...
                  revoke <machine> <trustId>
 
-Machine / CI Mount:
+Run & CI Mount:
+  cw run   [--project P] -- <command> [args...]
   cw mount [--github-env] [--keys K1,K2] [--required K1,K2] [--project ID] [--audience AUD]
 
 Global flags: --json  --org <orgId|name>  --help`)
@@ -1375,6 +1544,7 @@ async function main() {
   if (cmd === "status") return cmdStatus(args)
   if (cmd === "org") return cmdOrg(args)
   if (cmd === "sm") return cmdSm(args)
+  if (cmd === "run") return cmdRun(args)
   if (cmd === "mount") return cmdMount(args)
   throw new Error(`Unknown command: ${cmd} (run \`cw --help\`)`)
 }

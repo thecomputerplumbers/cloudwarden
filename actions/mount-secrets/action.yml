@@ -1,0 +1,41 @@
+name: "Cloudwarden Secrets Manager — Mount Secrets"
+description: "Mount end-to-end encrypted secrets from Cloudwarden Secrets Manager into GitHub Actions using short-lived OIDC or a machine token."
+inputs:
+  url:
+    description: "Cloudwarden server URL"
+    required: false
+    default: "https://vault.thecomputerplumbers.com"
+  oidc-key:
+    description: "Cloudwarden OIDC unwrap key (cwk1.<trustId>.<keyMaterial>). Requires permissions: id-token: write."
+    required: false
+    default: ""
+  audience:
+    description: "OIDC audience (aud) claim to request from GitHub Actions. Defaults to url."
+    required: false
+    default: ""
+  token:
+    description: "Fallback static Cloudwarden machine access token (cw1.<tokenId>.<clientSecret>.<keyMaterial>)."
+    required: false
+    default: ""
+  project-id:
+    description: "Optional project UUID to narrow fetched secrets."
+    required: false
+    default: ""
+  keys:
+    description: "Optional comma-separated allowlist of secret keys to mount."
+    required: false
+    default: ""
+  required:
+    description: "Optional comma-separated list of secret keys that must be present."
+    required: false
+    default: ""
+  optional:
+    description: "If true, exit 0 when neither oidc-key nor token is set."
+    required: false
+    default: "false"
+outputs:
+  mounted-keys:
+    description: "Comma-separated list of mounted secret key names (never values)."
+runs:
+  using: "node20"
+  main: "index.mjs"

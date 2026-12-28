@@ -387,6 +387,28 @@ test("cw CLI end-to-end: login, projects, secrets (--base64-file), machines, tok
       "KEY2"
     )
 
+    // 2b. Import .env file and run child process with injected secrets via `cw run`.
+    const dotenvFile = join(storage, ".env.import")
+    writeFileSync(
+      dotenvFile,
+      '# comment\nexport EXTRA_ONE="hello world"\nEXTRA_TWO=42\n'
+    )
+    await cw(["sm", "secrets", "import", dotenvFile, "--project", "sovri-ios"])
+    const runOut = (
+      await cw([
+        "run",
+        "--project",
+        "sovri-ios",
+        "--",
+        process.execPath,
+        "-e",
+        "console.log(process.env.EXTRA_ONE + ':' + process.env.EXTRA_TWO)",
+      ])
+    ).trim()
+    assert.equal(runOut, "hello world:42")
+    await cw(["sm", "secrets", "delete", "EXTRA_ONE", "--project", "sovri-ios"])
+    await cw(["sm", "secrets", "delete", "EXTRA_TWO", "--project", "sovri-ios"])
+
     // 3. Machine account + grant + static token mount.
     await cw(["sm", "machines", "create", "sovri-ios-ci"])
     await cw([
