@@ -55,7 +55,7 @@ test("SCIM sync links only new members and revokes only directory owned access",
     const { reconcileVaultDirectory } = await vite.ssrLoadModule(
       "/worker/bitwarden-directory-sync.ts"
     )
-    const { setOrgMemberCollections, listVaultCollections } =
+    const { setOrgMemberCollections, listVaultCollections, listVaultAccess } =
       await vite.ssrLoadModule("/worker/bitwarden-org.ts")
     const { saveVaultGroup, setMemberGroups } = await vite.ssrLoadModule(
       "/worker/bitwarden-groups.ts"
@@ -277,6 +277,26 @@ test("SCIM sync links only new members and revokes only directory owned access",
         })
       ).some((collection) => collection.id === groupOnlyCollectionId)
     assert.equal(await groupVisible(), true)
+    // Sync reads every organization in one batch; it must agree with the
+    // per-organization query on who the member is and what they see.
+    await db
+      .prepare(`UPDATE vault_membership SET status = 2 WHERE id = ?`)
+      .bind(linked.membership_id)
+      .run()
+    const { user_id: linkedUserId } = await db
+      .prepare(`SELECT user_id FROM vault_membership WHERE id = ?`)
+      .bind(linked.membership_id)
+      .first()
+    const [access] = await listVaultAccess(env, linkedUserId)
+    assert.equal(access.organization.id, orgId)
+    assert.equal(access.membership.id, linked.membership_id)
+    assert.deepEqual(
+      access.collections.map((collection) => collection.id).sort(),
+      (await listVaultCollections(env, orgId, access.membership))
+        .map((collection) => collection.id)
+        .sort()
+    )
+    assert.equal(access.rights.get(groupOnlyCollectionId).readOnly, true)
     assert.deepEqual(
       (
         await db

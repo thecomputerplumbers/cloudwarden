@@ -357,22 +357,72 @@ export async function sendEmailCode(email: string, password: string) {
   )
 }
 
+/** What opening the vault needs from the server. Everything secret in it is still encrypted. */
+const download = (access: string) =>
+  Promise.all([
+    api.sync(access),
+    api.getVaultSelection(access).catch(() => ({ excluded: [] })),
+  ])
+
+/** How long a download started before the password was submitted stays current enough to open. */
+const PREPARED_MS = 30_000
+let prepared: {
+  startedAt: number
+  tokens: Promise<api.TokenResponse>
+  data: ReturnType<typeof download>
+  failed: boolean
+} | null = null
+
+/**
+ * Refreshes the saved session and downloads its vault, still encrypted, so
+ * that unlocking waits only for key derivation. Called once typing starts.
+ */
+export function prepareUnlock() {
+  const saved = persisted()
+  if (!saved) return null
+  if (prepared && Date.now() - prepared.startedAt < PREPARED_MS) return prepared
+  // Refresh tokens rotate, so a refresh still running must finish first.
+  const previous = prepared?.tokens.catch(() => {}) ?? Promise.resolve()
+  const tokens = previous.then(async () => {
+    const current = persisted()
+    if (!current) throw new Error("Signed out")
+    const fresh = await api.refresh(current.refreshToken)
+    // Keep the rotated token even if the password turns out wrong, but never
+    // bring back a session that was signed out meanwhile.
+    if (persisted()?.refreshToken !== current.refreshToken)
+      throw new Error("The session changed. Try again.")
+    persist({ ...current, refreshToken: fresh.refresh_token })
+    return fresh
+  })
+  const attempt = {
+    startedAt: Date.now(),
+    tokens,
+    data: tokens.then((fresh) => download(fresh.access_token)),
+    failed: false,
+  }
+  prepared = attempt
+  // Submitting starts over after a failure; typing alone does not retry.
+  attempt.data.catch(() => {
+    attempt.failed = true
+  })
+  return attempt
+}
+
 /** Unlocks a saved session with the master password alone. */
 export async function unlock(password: string) {
   const saved = persisted()
-  if (!saved) return void set({ status: "signed-out" })
+  if (prepared?.failed) prepared = null
+  const ready = prepareUnlock()
+  if (!saved || !ready) return void set({ status: "signed-out" })
   set({ status: "loading", error: null })
+  warmDecryptor()
   try {
-    // The session refresh is a round trip and key derivation is local work: run both at once.
     const [tokens, masterKey] = await Promise.all([
-      api.refresh(saved.refreshToken).then((fresh) => {
-        // Keep the rotated refresh token even if the password turns out wrong.
-        persist({ ...saved, refreshToken: fresh.refresh_token })
-        return fresh
-      }),
+      ready.tokens,
       makeMasterKey(password, saved.email, saved.kdf),
     ])
-    await open(saved.email, saved.kdf, masterKey, tokens)
+    await open(saved.email, saved.kdf, masterKey, tokens, ready.data)
+    prepared = null
   } catch (error) {
     // A MAC failure unwrapping the user key is what a wrong password looks like.
     const wrong = error instanceof DecryptionError
@@ -390,14 +440,12 @@ async function open(
   email: string,
   kdf: KdfConfig,
   masterKey: Uint8Array,
-  tokens: api.TokenResponse
+  tokens: api.TokenResponse,
+  downloaded = download(tokens.access_token)
 ) {
   const access = tokens.access_token
   warmDecryptor()
-  const [data, selection] = await Promise.all([
-    api.sync(access),
-    api.getVaultSelection(access).catch(() => ({ excluded: [] })),
-  ])
+  const [data, selection] = await downloaded
   const keys = await unlockAccount({
     masterKey,
     key: tokens.Key ?? tokens.key ?? data.profile.key,
@@ -517,6 +565,7 @@ export function lock() {
 
 export function signOut() {
   secrets = null
+  prepared = null
   stopDecryptor()
   persist(null)
   set({ ...initial })

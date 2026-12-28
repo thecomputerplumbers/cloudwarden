@@ -1,6 +1,6 @@
 import { issueAttachmentToken, verifyAttachmentToken } from "./attachment-token"
 import { DurableObject } from "cloudflare:workers"
-import { and, eq, gte, like, lt } from "drizzle-orm"
+import { and, eq, getColumns, gte, isNull, like, lt } from "drizzle-orm"
 import { drizzle } from "drizzle-orm/durable-sqlite"
 import { migrate } from "drizzle-orm/durable-sqlite/migrator"
 
@@ -2141,12 +2141,26 @@ export class AppDatabase extends DurableObject<CloudflareEnv> {
 
   /** All ciphers, with their rendered fields filled in where the cache is empty. */
   private servedCiphers() {
-    const rows = this.db.select().from(schema.vaultCipher).all()
-    const stale = rows.filter((row) => row.served === null)
-    if (stale.length)
+    // Without payloads, which are as large again and only needed to render.
+    const {
+      payload,
+      revision: _revision,
+      ...columns
+    } = getColumns(schema.vaultCipher)
+    const rows = this.db.select(columns).from(schema.vaultCipher).all()
+    const stale = new Map(
+      rows.filter((row) => row.served === null).map((row) => [row.id, row])
+    )
+    if (stale.size)
       this.db.transaction((tx) => {
-        for (const row of stale) {
-          const rendered = serveCipher(row.payload)
+        const sources = tx
+          .select({ id: columns.id, payload })
+          .from(schema.vaultCipher)
+          .where(isNull(schema.vaultCipher.served))
+          .all()
+        for (const source of sources) {
+          const row = stale.get(source.id)!
+          const rendered = serveCipher(source.payload)
           row.served = rendered.served
           row.servedPersonal = rendered.servedPersonal
           tx.update(schema.vaultCipher)

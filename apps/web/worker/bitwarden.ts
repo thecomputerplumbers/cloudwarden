@@ -115,6 +115,7 @@ import {
   listOrgMembers,
   orgMemberCollections,
   listVaultCollections,
+  listVaultAccess,
   listVaultCollectionRights,
   listVaultOrganizations,
   organizationResponse,
@@ -124,6 +125,7 @@ import {
   setOrgCipherCollectionsMany,
   setOrgMemberCollections,
   validOrgCollections,
+  vaultCollectionAccess,
   writableVaultCollections,
   writableCollectionRights,
   updateVaultCollection,
@@ -943,35 +945,21 @@ function rawJson(body: string, status = 200) {
   })
 }
 
-type OrganizationRow = Awaited<
-  ReturnType<typeof listVaultOrganizations>
->[number]
-
 /**
  * The collections and shared ciphers a member sees across their
- * organizations. Per organization: collections and cipher locators are read
- * together, collection rights reuse those collections, and the organization's
- * Durable Object renders the visible ciphers in one call.
+ * organizations. Each organization's Durable Object renders the visible
+ * ciphers in one call.
  */
 async function sharedVaults(
   env: CloudflareEnv,
   userId: string,
   origin: string,
-  organizations: OrganizationRow[]
+  access: Awaited<ReturnType<typeof listVaultAccess>>
 ) {
   const perOrganization = await Promise.all(
-    organizations.map(async ({ organization, membership }) => {
-      const [collections, locators] = await Promise.all([
-        listVaultCollections(env, organization.id, membership),
-        listOrgCipherLocators(env, organization.id),
-      ])
-      const rights = await listVaultCollectionRights(
-        env,
-        organization.id,
-        membership,
-        collections
-      )
-      const access = locators.flatMap((locator) => {
+    access.map(async (entry) => {
+      const { organization, membership, collections, rights, locators } = entry
+      const visible = locators.flatMap((locator) => {
         const allowed =
           locator && cipherCollectionRights(rights, locator.collectionIds)
         return allowed
@@ -994,10 +982,10 @@ async function sharedVaults(
             ]
           : []
       })
-      const ciphers = access.length
+      const ciphers = visible.length
         ? await env.APP_DATABASE.getByName(
             `org:${organization.id}`
-          ).syncSharedCiphers(userId, origin, organization.id, access)
+          ).syncSharedCiphers(userId, origin, organization.id, visible)
         : []
       return {
         collections: collections.map((collection) =>
@@ -3565,18 +3553,17 @@ export async function handleBitwarden(
     return json(await breaches.json())
   }
   if (path === "/api/collections" && method === "GET") {
+    // Not `listVaultAccess`: that also reads every shared cipher's locator.
     const organizations = await listVaultOrganizations(env, user.id)
     const collections = (
       await Promise.all(
         organizations.map(async ({ organization, membership }) => {
-          const rights = await listVaultCollectionRights(
+          const { collections, rights } = await vaultCollectionAccess(
             env,
             organization.id,
             membership
           )
-          return (
-            await listVaultCollections(env, organization.id, membership)
-          ).map((collection) =>
+          return collections.map((collection) =>
             collectionResponse(
               collection,
               membership,
@@ -3808,29 +3795,27 @@ export async function handleBitwarden(
         : failure("Invalid collection access")
     }
     if (method !== "GET") return failure("Not found", 404)
-    const rights = await listVaultCollectionRights(env, orgId, membership)
+    const { collections, rights } = await vaultCollectionAccess(
+      env,
+      orgId,
+      membership
+    )
     const access =
       membership.role <= 1 || [...rights.values()].some((grant) => grant.manage)
         ? await listCollectionAccess(env, orgId)
         : null
-    const details = (await listVaultCollections(env, orgId, membership)).map(
-      (collection) => ({
-        ...collectionResponse(
-          collection,
-          membership,
-          rights.get(collection.id)!
-        ),
-        assigned: true,
-        unmanaged: false,
-        users: rights.get(collection.id)?.manage
-          ? (access?.get(collection.id)?.users ?? [])
-          : [],
-        groups: rights.get(collection.id)?.manage
-          ? (access?.get(collection.id)?.groups ?? [])
-          : [],
-        object: "collectionAccessDetails",
-      })
-    )
+    const details = collections.map((collection) => ({
+      ...collectionResponse(collection, membership, rights.get(collection.id)!),
+      assigned: true,
+      unmanaged: false,
+      users: rights.get(collection.id)?.manage
+        ? (access?.get(collection.id)?.users ?? [])
+        : [],
+      groups: rights.get(collection.id)?.manage
+        ? (access?.get(collection.id)?.groups ?? [])
+        : [],
+      object: "collectionAccessDetails",
+    }))
     if (collectionAccessMatch[2] === "details") return json(list(details))
     const one = details.find((item) => item.id === collectionAccessMatch[3])
     if (!one) return failure("Collection not found", 404)
@@ -3845,13 +3830,11 @@ export async function handleBitwarden(
     if (!membership) return failure("Organization not found", 404)
     if (membership.role > 1 || !membership.accessAll)
       return failure("Organization export is forbidden", 403)
-    const collections = await listVaultCollections(env, orgId, membership)
-    const collectionRights = await listVaultCollectionRights(
-      env,
-      orgId,
-      membership
-    )
-    const locators = await listOrgCipherLocators(env, orgId)
+    const [{ collections, rights: collectionRights }, locators] =
+      await Promise.all([
+        vaultCollectionAccess(env, orgId, membership),
+        listOrgCipherLocators(env, orgId),
+      ])
     const orgVault = await env.APP_DATABASE.getByName(`org:${orgId}`)
     const collectionIdsByCipher = new Map(
       locators.flatMap((locator) =>
@@ -4370,16 +4353,19 @@ export async function handleBitwarden(
         : failure("Organization not found", 404)
     }
     if (path.endsWith("/collections") && method === "GET") {
-      const rights = await listVaultCollectionRights(env, orgId, membership)
+      const { collections, rights } = await vaultCollectionAccess(
+        env,
+        orgId,
+        membership
+      )
       return json(
         list(
-          (await listVaultCollections(env, orgId, membership)).map(
-            (collection) =>
-              collectionResponse(
-                collection,
-                membership,
-                rights.get(collection.id)!
-              )
+          collections.map((collection) =>
+            collectionResponse(
+              collection,
+              membership,
+              rights.get(collection.id)!
+            )
           )
         )
       )
@@ -4674,7 +4660,7 @@ export async function handleBitwarden(
     // Each vault (the user's own, and each organization's) is read and
     // rendered inside its Durable Object in one call, and the independent
     // reads run together: in series, the round trips are most of the wait.
-    const organizationsRead = listVaultOrganizations(env, user.id)
+    const organizationsRead = listVaultAccess(env, user.id)
     const twoFactorRead = Promise.all([
       getTotp(env, user.id),
       getEmailTwoFactor(env, user.id),
@@ -4734,7 +4720,7 @@ export async function handleBitwarden(
   if (path === "/api/ciphers" && method === "GET") {
     const [own, shared] = await Promise.all([
       vault.syncVault(user.id, origin),
-      listVaultOrganizations(env, user.id).then((rows) =>
+      listVaultAccess(env, user.id).then((rows) =>
         sharedVaults(env, user.id, origin, rows)
       ),
     ])
