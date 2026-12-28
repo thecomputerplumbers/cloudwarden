@@ -29,11 +29,20 @@ const hostOf = (uri: string) => {
   }
 }
 
-/** Whether an item matches a search: its name, username, URI hosts, card brand, or notes, ignoring case. */
-export function matches(item: VaultItem, query: string) {
-  const terms = query.toLowerCase().split(/\s+/).filter(Boolean)
-  if (!terms.length) return true
-  const haystack = [
+// The store replaces the array on edits. Keep the lazy index only as long as its snapshot.
+const searchIndexes = new WeakMap<readonly VaultItem[], string[]>()
+
+function searchIndex(items: readonly VaultItem[]) {
+  let index = searchIndexes.get(items)
+  if (!index) {
+    index = []
+    searchIndexes.set(items, index)
+  }
+  return index
+}
+
+function searchableText(item: VaultItem) {
+  return [
     item.name,
     item.login?.username,
     ...(item.login?.uris ?? []).map((entry) => hostOf(entry.uri)),
@@ -44,16 +53,57 @@ export function matches(item: VaultItem, query: string) {
     .filter(Boolean)
     .join(" ")
     .toLowerCase()
-  return terms.every((term) => haystack.includes(term))
+}
+
+/** Vault badges include excluded vaults. All other counts follow the selection. */
+export function sidebarCounts(
+  items: VaultItem[],
+  excluded: ReadonlySet<string>
+) {
+  const vaults = new Map<string, number>()
+  const folders = new Map<string, number>()
+  const collections = new Map<string, number>()
+  const views: Record<ItemFilter["view"], number> = {
+    all: 0,
+    favorites: 0,
+    trash: 0,
+    login: 0,
+    card: 0,
+    identity: 0,
+    note: 0,
+    sshKey: 0,
+  }
+  function add(counts: Map<string, number>, id: string) {
+    counts.set(id, (counts.get(id) ?? 0) + 1)
+  }
+  for (const item of items) {
+    const id = vaultOf(item)
+    if (!item.deleted) add(vaults, id)
+    if (excluded.has(id)) continue
+    if (item.deleted) {
+      views.trash++
+      continue
+    }
+    views.all++
+    if (item.favorite) views.favorites++
+    if (item.kind !== "unknown") views[item.kind]++
+    if (item.folderId !== null) add(folders, item.folderId)
+    const ids = item.collectionIds
+    for (const collection of ids.length > 1 ? new Set(ids) : ids)
+      add(collections, collection)
+  }
+  return { vaults, folders, collections, views }
 }
 
 /** The items to list: in a selected vault, in the chosen view, folder or collection, and matching the search. */
 export function visibleItems(
-  items: VaultItem[],
+  items: readonly VaultItem[],
   excluded: ReadonlySet<string>,
   filter: ItemFilter
 ) {
-  return items.filter((item) => {
+  const terms = filter.query.toLowerCase().split(/\s+/).filter(Boolean)
+  const index = terms.length ? searchIndex(items) : null
+  return items.filter((item, position) => {
     if (excluded.has(vaultOf(item))) return false
     if (filter.view === "trash") {
       if (!item.deleted) return false
@@ -74,7 +124,10 @@ export function visibleItems(
       !item.collectionIds.includes(filter.collectionId)
     )
       return false
-    return matches(item, filter.query)
+    if (!index) return true
+    const text = (index[position] ??= searchableText(item))
+    for (const term of terms) if (!text.includes(term)) return false
+    return true
   })
 }
 

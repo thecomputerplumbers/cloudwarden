@@ -30,8 +30,13 @@ import {
   Trash2Icon,
   UsersIcon,
 } from "lucide-react"
-import type { ReactNode } from "react"
-import { onlyVault, toggleVault, vaultOf, type ItemFilter } from "../filter.ts"
+import { useMemo, type ReactNode } from "react"
+import {
+  onlyVault,
+  sidebarCounts,
+  toggleVault,
+  type ItemFilter,
+} from "../filter.ts"
 import * as vault from "../store.ts"
 import { Wordmark, VaultDot } from "./brand.tsx"
 
@@ -132,10 +137,10 @@ export function Sidebar({
   const state = vault.useVault()
   const ids = state.vaults.map((entry) => entry.id)
   const selected = ids.filter((id) => !state.excluded.has(id))
-  const live = state.items.filter((item) => !item.deleted)
-  const inSelection = live.filter((item) => !state.excluded.has(vaultOf(item)))
-  const countIn = (vaultId: string) =>
-    live.filter((item) => vaultOf(item) === vaultId).length
+  const counts = useMemo(
+    () => sidebarCounts(state.items, state.excluded),
+    [state.items, state.excluded]
+  )
   const go = (patch: Partial<ItemFilter>) =>
     onFilter({ view: "all", query: filter.query, ...patch })
   const collections = state.collections.filter(
@@ -217,7 +222,7 @@ export function Sidebar({
                   Only
                 </button>
                 <span className="font-mono text-[0.7rem] text-muted-foreground tabular-nums group-hover/vault:hidden">
-                  {countIn(entry.id)}
+                  {counts.vaults.get(entry.id) ?? 0}
                 </span>
               </div>
             )
@@ -232,13 +237,7 @@ export function Sidebar({
               onClick={() => go({ view })}
               icon={<Icon className="size-4" />}
               label={label}
-              count={
-                view === "all"
-                  ? inSelection.length
-                  : view === "favorites"
-                    ? inSelection.filter((item) => item.favorite).length
-                    : inSelection.filter((item) => item.kind === view).length
-              }
+              count={counts.views[view]}
             />
           ))}
         </Section>
@@ -252,10 +251,7 @@ export function Sidebar({
                 onClick={() => go({ folderId: folder.id })}
                 icon={<FolderIcon className="size-4" />}
                 label={folder.name}
-                count={
-                  inSelection.filter((item) => item.folderId === folder.id)
-                    .length
-                }
+                count={counts.folders.get(folder.id) ?? 0}
               />
             ))}
           </Section>
@@ -278,11 +274,7 @@ export function Sidebar({
                   </span>
                 }
                 label={collection.name}
-                count={
-                  inSelection.filter((item) =>
-                    item.collectionIds.includes(collection.id)
-                  ).length
-                }
+                count={counts.collections.get(collection.id) ?? 0}
               />
             ))}
           </Section>
@@ -294,11 +286,7 @@ export function Sidebar({
             onClick={() => go({ view: "trash" })}
             icon={<Trash2Icon className="size-4" />}
             label="Trash"
-            count={
-              state.items.filter(
-                (item) => item.deleted && !state.excluded.has(vaultOf(item))
-              ).length
-            }
+            count={counts.views.trash}
           />
           <Row
             onClick={onSends}

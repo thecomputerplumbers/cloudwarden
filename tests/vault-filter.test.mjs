@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import {
   onlyVault,
+  sidebarCounts,
   toggleVault,
   visibleItems,
 } from "../apps/web/vault/filter.ts"
@@ -38,6 +39,49 @@ const items = [
 ]
 const names = (list) => list.map((entry) => entry.name)
 const all = { view: "all", query: "" }
+
+test("sidebar badges count live vaults, selected memberships and trash separately", () => {
+  const counts = sidebarCounts(
+    [
+      ...items,
+      item("Shared", {
+        collectionIds: ["a", "b", "a"],
+        organizationId: "org-b",
+      }),
+      item("Locked", { kind: "unknown", folderId: "work" }),
+      item("Deleted", { organizationId: "org-a", deleted: true }),
+    ],
+    new Set(["org-a"])
+  )
+  assert.deepEqual(Object.fromEntries(counts.vaults), {
+    personal: 3,
+    "org-a": 1,
+    "org-b": 2,
+  })
+  assert.deepEqual(Object.fromEntries(counts.collections), { a: 1, b: 1 })
+  assert.deepEqual(Object.fromEntries(counts.folders), { work: 1 })
+  assert.deepEqual(counts.views, {
+    all: 5,
+    favorites: 1,
+    login: 3,
+    card: 1,
+    identity: 0,
+    note: 0,
+    sshKey: 0,
+    trash: 1,
+  })
+})
+
+test("search follows edits with the same item ID and matches hosts, not paths", () => {
+  const search = (entry, query) =>
+    visibleItems([entry], new Set(), { ...all, query })
+  const original = items[0]
+  assert.deepEqual(search(original, "COM  Seth"), [original])
+  assert.deepEqual(search(original, "login"), [])
+  const edited = { ...original, login: null, name: "Updated" }
+  assert.deepEqual(search(edited, "github"), [])
+  assert.deepEqual(search(edited, "updated"), [edited])
+})
 
 test("every vault is shown until one is left out", () => {
   assert.deepEqual(names(visibleItems(items, new Set(), all)), [
