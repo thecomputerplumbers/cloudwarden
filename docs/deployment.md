@@ -38,9 +38,12 @@ approval rule if the project requires release approval.
 
 ## Release
 
-The Deploy workflow is manually dispatched from main and selects exactly one
-environment. It runs the isolated smoke tests first. You can run the same release
-command locally from a clean, committed checkout:
+Every push to main deploys to production through the Deploy workflow; pushes that
+land during a deploy wait, and only the newest of them runs. Dispatch the workflow
+by hand for staging or to redeploy. It runs the isolated smoke tests first. In a
+copy of this repository only the manual dispatch runs, until you change the
+repository name in the workflow. You can run the same release command locally from
+a clean, committed checkout:
 
 ```sh
 pnpm run deploy staging
@@ -54,7 +57,7 @@ It then applies D1 migrations, deploys that exact built artifact, and checks
 the canonical HTTPS health endpoint for the expected commit marker, D1 schema,
 Durable Object, attachment bucket, and configured dependencies. It also checks
 the Bitwarden config route and bundled
-web vault page. No production deploy occurs on a plain push.
+web vault page. A failed check before the migrations leaves production unchanged.
 
 Use backward-compatible migrations: the old Worker can still serve requests
 between migration and deployment. Split destructive schema changes across

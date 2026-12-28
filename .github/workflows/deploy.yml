@@ -1,5 +1,8 @@
 name: Deploy
+# Every push to main goes to production. Run it by hand for staging, or to redeploy.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       environment:
@@ -9,10 +12,12 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: deploy-${{ inputs.environment }}
+  group: deploy-${{ inputs.environment || 'production' }}
   cancel-in-progress: false
 jobs:
   route:
+    # Copies of this template deploy by hand until they set up their own credentials.
+    if: github.event_name == 'workflow_dispatch' || github.repository == 'thecomputerplumbers/cloudwarden'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -29,7 +34,7 @@ jobs:
     needs: route
     runs-on: ${{ needs.route.outputs.runner }}
     timeout-minutes: 20
-    environment: ${{ inputs.environment }}
+    environment: ${{ inputs.environment || 'production' }}
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
@@ -37,7 +42,7 @@ jobs:
       - name: Require Cloudflare credentials
         run: |
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "::error::Set the CLOUDFLARE_API_TOKEN secret and CLOUDFLARE_ACCOUNT_ID variable on the ${{ inputs.environment }} environment"
+            echo "::error::Set the CLOUDFLARE_API_TOKEN secret and CLOUDFLARE_ACCOUNT_ID variable on the ${{ inputs.environment || 'production' }} environment"
             exit 1
           fi
       - uses: actions/checkout@v7
@@ -45,4 +50,4 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test:worker
       # `pnpm deploy` is pnpm's own workspace command; `run` reaches the script.
-      - run: pnpm run deploy "${{ inputs.environment }}"
+      - run: pnpm run deploy "${{ inputs.environment || 'production' }}"

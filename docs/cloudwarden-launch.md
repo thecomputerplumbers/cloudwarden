@@ -24,8 +24,8 @@ Registration on production is controlled by `SIGNUPS_ALLOWED`,
 `cloudwarden-prod`, not committed variables: the allow-list stays private and
 the values survive every deploy. Registration is closed if `SIGNUPS_ALLOWED`
 is ever absent. Change one with `wrangler secret put <NAME>` in `apps/web`.
-Production is released with `pnpm run deploy production`; a plain push does
-not deploy.
+Every push to main deploys to production (`.github/workflows/deploy.yml`);
+`pnpm run deploy production` does the same by hand.
 
 `vault.thecomputerplumbers.com` has been attached to the `cloudwarden-prod`
 Worker since 2026-10-06. It previously served a separate Vaultwarden Container
