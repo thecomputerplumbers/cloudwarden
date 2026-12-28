@@ -3553,12 +3553,26 @@ export async function handleBitwarden(
     return json(await breaches.json())
   }
   if (path === "/api/collections" && method === "GET") {
-    const collections = (await listVaultAccess(env, user.id)).flatMap(
-      ({ membership, collections, rights }) =>
-        collections.map((collection) =>
-          collectionResponse(collection, membership, rights.get(collection.id)!)
-        )
-    )
+    // Not `listVaultAccess`: that also reads every shared cipher's locator.
+    const organizations = await listVaultOrganizations(env, user.id)
+    const collections = (
+      await Promise.all(
+        organizations.map(async ({ organization, membership }) => {
+          const { collections, rights } = await vaultCollectionAccess(
+            env,
+            organization.id,
+            membership
+          )
+          return collections.map((collection) =>
+            collectionResponse(
+              collection,
+              membership,
+              rights.get(collection.id)!
+            )
+          )
+        })
+      )
+    ).flat()
     return json(list(collections))
   }
   if (path === "/api/organizations" && method === "POST") {

@@ -1,6 +1,6 @@
 import { issueAttachmentToken, verifyAttachmentToken } from "./attachment-token"
 import { DurableObject } from "cloudflare:workers"
-import { and, eq, getColumns, gte, like, lt } from "drizzle-orm"
+import { and, eq, getColumns, gte, isNull, like, lt } from "drizzle-orm"
 import { drizzle } from "drizzle-orm/durable-sqlite"
 import { migrate } from "drizzle-orm/durable-sqlite/migrator"
 
@@ -2148,15 +2148,18 @@ export class AppDatabase extends DurableObject<CloudflareEnv> {
       ...columns
     } = getColumns(schema.vaultCipher)
     const rows = this.db.select(columns).from(schema.vaultCipher).all()
-    const stale = rows.filter((row) => row.served === null)
-    if (stale.length)
+    const stale = new Map(
+      rows.filter((row) => row.served === null).map((row) => [row.id, row])
+    )
+    if (stale.size)
       this.db.transaction((tx) => {
-        for (const row of stale) {
-          const source = tx
-            .select({ payload })
-            .from(schema.vaultCipher)
-            .where(eq(schema.vaultCipher.id, row.id))
-            .get()!
+        const sources = tx
+          .select({ id: columns.id, payload })
+          .from(schema.vaultCipher)
+          .where(isNull(schema.vaultCipher.served))
+          .all()
+        for (const source of sources) {
+          const row = stale.get(source.id)!
           const rendered = serveCipher(source.payload)
           row.served = rendered.served
           row.servedPersonal = rendered.servedPersonal
