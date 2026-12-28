@@ -4852,7 +4852,9 @@ export async function handleBitwarden(
     return new Response(null, { status: 200 })
   }
   if (path === "/api/ciphers/import" && method === "POST") {
-    const body = await bodyOf(request)
+    // Bitwarden's apps send a whole vault in one request, about 1,100
+    // characters per login. The Durable Object call it becomes can carry 32 MiB.
+    const body = await bodyOf(request, 25_000_000)
     const rawFolders = body && field(body, "folders")
     const rawCiphers = body && field(body, "ciphers")
     const rawRelations = body && field(body, "folderRelationships")
@@ -4861,7 +4863,7 @@ export async function handleBitwarden(
       !Array.isArray(rawCiphers) ||
       !Array.isArray(rawRelations) ||
       rawFolders.length > 1000 ||
-      rawCiphers.length > 1000 ||
+      rawCiphers.length > 10_000 ||
       rawRelations.length > rawCiphers.length
     )
       return failure("Invalid vault import")
