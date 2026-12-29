@@ -286,7 +286,7 @@ export function formatGithubEnv(entries) {
 
 function input(name) {
   return (
-    process.env[`INPUT_${name.replaceAll(" ", "_").toUpperCase()}`] ?? ""
+    process.env[`INPUT_${name.replaceAll("-", "_").toUpperCase()}`] ?? ""
   ).trim()
 }
 
