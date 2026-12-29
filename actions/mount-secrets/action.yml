@@ -36,6 +36,23 @@ inputs:
 outputs:
   mounted-keys:
     description: "Comma-separated list of mounted secret key names (never values)."
+    value: ${{ steps.mount.outputs.mounted-keys }}
 runs:
-  using: "node20"
-  main: "index.mjs"
+  using: "composite"
+  steps:
+    - uses: actions/setup-node@v7
+      with:
+        node-version: "26.15.1"
+        package-manager-cache: false
+    - id: mount
+      shell: bash
+      run: node "$GITHUB_ACTION_PATH/index.mjs"
+      env:
+        INPUT_URL: ${{ inputs.url }}
+        INPUT_OIDC_KEY: ${{ inputs.oidc-key }}
+        INPUT_AUDIENCE: ${{ inputs.audience }}
+        INPUT_TOKEN: ${{ inputs.token }}
+        INPUT_PROJECT_ID: ${{ inputs.project-id }}
+        INPUT_KEYS: ${{ inputs.keys }}
+        INPUT_REQUIRED: ${{ inputs.required }}
+        INPUT_OPTIONAL: ${{ inputs.optional }}
